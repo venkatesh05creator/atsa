@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://asta.local/schemas/1.0.0/action.schema.json",
+  "title": "Computer-Use Action Contract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "action_id",
+    "session_id",
+    "device_id",
+    "protocol_version",
+    "action_type",
+    "target_application",
+    "target_window",
+    "target_element",
+    "parameters",
+    "permission_context",
+    "risk_category",
+    "approval_status",
+    "expiry",
+    "correlation_id",
+    "execution_mode",
+    "action_digest"
+  ],
+  "properties": {
+    "action_id": { "type": "string", "minLength": 1 },
+    "session_id": { "type": "string", "minLength": 1 },
+    "device_id": { "type": "string", "minLength": 1 },
+    "protocol_version": { "type": "string", "const": "1.0.0" },
+    "action_type": {
+      "type": "string",
+      "enum": [
+        "INSPECT_SCREEN",
+        "GET_ACTIVE_WINDOW",
+        "READ_ACCESSIBILITY_TREE",
+        "CLICK_ELEMENT",
+        "CLICK_COORDINATE",
+        "TYPE_TEXT",
+        "SCROLL",
+        "PRESS_KEY",
+        "OPEN_APPLICATION",
+        "SWITCH_WINDOW",
+        "CAPTURE_SCREEN_REGION",
+        "WAIT_FOR_STATE"
+      ]
+    },
+    "target_application": { "type": ["string", "null"] },
+    "target_window": { "type": ["string", "null"] },
+    "target_element": { "type": ["string", "null"] },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "permission_context": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["granted_scopes", "screen_capture_authorized", "input_authorized"],
+      "properties": {
+        "granted_scopes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "screen_capture_authorized": { "type": "boolean" },
+        "input_authorized": { "type": "boolean" }
+      }
+    },
+    "risk_category": {
+      "type": "string",
+      "enum": [
+        "READ_ONLY",
+        "LOW_IMPACT",
+        "HIGH_IMPACT",
+        "MANDATORY_APPROVAL",
+        "FORBIDDEN"
+      ]
+    },
+    "approval_status": {
+      "type": "string",
+      "enum": ["PENDING", "NOT_REQUIRED", "APPROVED", "DENIED", "EXPIRED"]
+    },
+    "expiry": { "type": "string", "format": "date-time" },
+    "correlation_id": { "type": "string", "minLength": 1 },
+    "execution_mode": {
+      "type": "string",
+      "enum": ["dry_run", "live"]
+    },
+    "action_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "mandatory_approval_reason": {
+      "type": ["string", "null"],
+      "enum": [
+        null,
+        "PAYMENTS",
+        "PURCHASES",
+        "CREDENTIAL_SUBMISSION",
+        "OTP_SUBMISSION",
+        "MESSAGE_SENDING",
+        "EMAIL_SENDING",
+        "DESTRUCTIVE_FILE_OPERATIONS",
+        "SOFTWARE_INSTALLATION",
+        "EXTERNAL_DATA_SHARING",
+        "SECURITY_PERMISSION_CHANGES",
+        "IRREVERSIBLE_ACTIONS"
+      ]
+    }
+  }
+}
