@@ -32,6 +32,9 @@ class ApprovalManager:
 
     def request_approval(self, action: ActionRequest, *, now: Optional[datetime] = None) -> PendingApprovalPrompt:
         current = now or datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        exp = action.expiry if action.expiry.tzinfo else action.expiry.replace(tzinfo=timezone.utc)
         prompt = PendingApprovalPrompt(
             action_id=action.action_id,
             action_type=action.action_type.value,
@@ -40,7 +43,7 @@ class ApprovalManager:
             target_element=action.target_element,
             risk_category=action.risk_category.value,
             action_digest=action.action_digest,
-            expires_at=min(action.expiry, current + timedelta(seconds=self._default_ttl)),
+            expires_at=min(exp, current + timedelta(seconds=self._default_ttl)),
         )
         self._pending[action.action_id] = prompt
         return prompt

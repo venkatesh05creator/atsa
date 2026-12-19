@@ -91,9 +91,9 @@ class TaskPlanner:
                 permission_context.model_dump()
                 if permission_context
                 else PermissionContext(
-                    granted_scopes=["screen.read", "input.write"],
-                    screen_capture_authorized=True,
-                    input_authorized=True,
+                    granted_scopes=[],
+                    screen_capture_authorized=False,
+                    input_authorized=False,
                 ).model_dump()
             ),
             "risk_category": risk_category.value,

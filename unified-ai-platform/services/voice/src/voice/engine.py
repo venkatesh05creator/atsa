@@ -77,7 +77,11 @@ class VoiceEngine:
         audio_bytes = bytes(self._audio_buffer)
         self._audio_buffer.clear()  # Privacy: do not retain raw mic audio
 
-        text = self._stt.transcribe(audio_bytes).strip()
+        try:
+            text = self._stt.transcribe(audio_bytes).strip()
+        except Exception:
+            self.state = VoiceState.IDLE
+            raise
         if not text:
             self.state = VoiceState.IDLE
             return None
@@ -134,10 +138,12 @@ class VoiceEngine:
 
     def interrupt(self, *, now: Optional[float] = None) -> None:
         """Immediately stop TTS, clear audio buffers, and enter INTERRUPTED."""
-        self._tts.stop()
-        self._tts_active = False
-        self._last_tts_end_ts = now if now is not None else time.monotonic()
-        self._audio_buffer.clear()
-        self._pending_utterances.clear()
-        self._vad.reset()
-        self.state = VoiceState.INTERRUPTED
+        try:
+            self._tts.stop()
+        finally:
+            self._tts_active = False
+            self._last_tts_end_ts = now if now is not None else time.monotonic()
+            self._audio_buffer.clear()
+            self._pending_utterances.clear()
+            self._vad.reset()
+            self.state = VoiceState.INTERRUPTED

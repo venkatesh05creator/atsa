@@ -8,7 +8,7 @@ from brain.memory.store import MemoryEngine
 from brain.orchestrator.coordinator import Coordinator, PlannedStep, TaskPlanner
 from brain.policy.audit import AuditLogger
 from brain.policy.engine import PolicyEngine
-from brain.protocol.models import ActionRequest, ActionType, RiskCategory
+from brain.protocol.models import ActionRequest, ActionType, PermissionContext, RiskCategory
 from tests.fixtures.protocol_fixtures import make_session
 from voice.engine import VoiceEngine
 
@@ -65,6 +65,11 @@ def test_voice_confirmed_utterance_drives_verified_orchestration_and_tts() -> No
             action=planner.build_action(
                 session=session,
                 action_type=ActionType.GET_ACTIVE_WINDOW,
+                permission_context=PermissionContext(
+                    granted_scopes=["screen.read"],
+                    screen_capture_authorized=True,
+                    input_authorized=False,
+                ),
                 risk_category=RiskCategory.READ_ONLY,
             ),
         )

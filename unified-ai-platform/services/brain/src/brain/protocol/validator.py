@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,23 @@ from .errors import ErrorCode, ProtocolError
 from .models import ActionRequest, MessageEnvelope, SUPPORTED_PROTOCOL_VERSION
 
 SCHEMAS_DIR = Path(__file__).resolve().parents[5] / "packages" / "schemas"
+
+
+def _build_format_checker() -> FormatChecker:
+    checker = FormatChecker()
+
+    @checker.checks("date-time")
+    def _check_datetime(value: Any) -> bool:
+        if not isinstance(value, str):
+            return False
+        s = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            datetime.fromisoformat(s)
+            return True
+        except ValueError:
+            return False
+
+    return checker
 
 
 def _load_schema(name: str) -> dict[str, Any]:
@@ -29,10 +47,10 @@ class ProtocolValidator:
         self._envelope_schema = _load_schema("envelope.schema.json")
         self._action_schema = _load_schema("action.schema.json")
         self._envelope_validator = Draft202012Validator(
-            self._envelope_schema, format_checker=FormatChecker()
+            self._envelope_schema, format_checker=_build_format_checker()
         )
         self._action_validator = Draft202012Validator(
-            self._action_schema, format_checker=FormatChecker()
+            self._action_schema, format_checker=_build_format_checker()
         )
 
     def validate_envelope(self, raw: dict[str, Any]) -> MessageEnvelope:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import math
 from typing import Optional
 
@@ -38,10 +39,14 @@ def detect_state_change(
 ) -> StateChangeReport:
     structural_changed = before.structural_hash != after.structural_hash
 
-    before_ids = {(e.automation_id, e.name, e.bounds) for e in before.elements if not e.is_password}
-    after_ids = {(e.automation_id, e.name, e.bounds) for e in after.elements if not e.is_password}
-    added = len(after_ids - before_ids)
-    removed = len(before_ids - after_ids)
+    before_counts = Counter(
+        (e.automation_id, e.name, e.bounds) for e in before.elements if not e.is_password
+    )
+    after_counts = Counter(
+        (e.automation_id, e.name, e.bounds) for e in after.elements if not e.is_password
+    )
+    added = sum((after_counts - before_counts).values())
+    removed = sum((before_counts - after_counts).values())
 
     rms = 0.0
     visual_changed = False
