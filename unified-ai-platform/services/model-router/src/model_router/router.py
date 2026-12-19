@@ -43,9 +43,14 @@ class ModelRouter:
         self,
         adapter: ProviderAdapter,
         capability: ModelCapability,
+        *,
+        free_only: bool = False,
     ) -> Optional[ModelDescriptor]:
-        # Prefer free-tier models matching required capability
-        candidates = [m for m in adapter.models if capability in m.capabilities]
+        candidates = [
+            m
+            for m in adapter.models
+            if capability in m.capabilities and (not free_only or m.is_free_tier)
+        ]
         if not candidates:
             return None
         candidates.sort(key=lambda m: (not m.is_free_tier, m.model_id))
@@ -56,16 +61,20 @@ class ModelRouter:
         used_fallback = False
         active_request = request
 
-        # Prefer adapters offering free-tier models for the requested capability first
-        ordered_adapters = sorted(
-            self._adapters,
-            key=lambda a: not any(
-                m.is_free_tier and request.required_capability in m.capabilities
-                for m in a.models
-            ),
-        )
+        # Pass 1: try free-tier models across all providers; Pass 2: paid fallback
+        attempts: list[tuple[ProviderAdapter, ModelDescriptor]] = []
+        for free_only in (True, False):
+            for adapter in self._adapters:
+                model = self._select_model(adapter, request.required_capability, free_only=free_only)
+                if model is not None and (adapter, model) not in attempts:
+                    attempts.append((adapter, model))
 
-        for idx, adapter in enumerate(ordered_adapters):
+        if not attempts:
+            raise NoAvailableProviderError(
+                f"No configured AI provider supports {request.required_capability.value}"
+            )
+
+        for idx, (adapter, model) in enumerate(attempts):
             quota = self._quotas[adapter.provider_id]
             if not adapter.authenticated:
                 errors.append(f"{adapter.provider_id}: unauthenticated")
@@ -74,11 +83,6 @@ class ModelRouter:
                 quota.exhausted = True
                 errors.append(f"{adapter.provider_id}: quota exhausted")
                 used_fallback = True
-                continue
-
-            model = self._select_model(adapter, request.required_capability)
-            if model is None:
-                errors.append(f"{adapter.provider_id}: no model for {request.required_capability.value}")
                 continue
 
             if idx > 0 or used_fallback:

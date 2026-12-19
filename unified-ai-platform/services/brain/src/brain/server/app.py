@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -216,7 +217,25 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         try:
             while True:
-                raw = await websocket.receive_json()
+                raw_text = await websocket.receive_text()
+                try:
+                    raw = json.loads(raw_text)
+                except json.JSONDecodeError as exc:
+                    err = ProtocolError(
+                        ErrorCode.INVALID_ENVELOPE,
+                        f"Malformed JSON frame: {exc.msg}",
+                    )
+                    audit.record("protocol_error", err.to_payload())
+                    await websocket.send_json(
+                        _make_envelope(
+                            MessageType.ERROR,
+                            session.session_id if session else "unauthenticated",
+                            "unknown",
+                            err.correlation_id,
+                            err.to_payload(),
+                        )
+                    )
+                    continue
                 try:
                     env = validator.validate_envelope(raw)
                 except ProtocolError as err:
@@ -254,18 +273,39 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                         return
 
                     session_id = str(uuid.uuid4())
-                    platform_str = env.payload.get("platform", PlatformType.TEST_FAKE.value)
-                    supported = [
-                        ActionType(a)
-                        for a in env.payload.get(
-                            "supported_actions",
-                            [ActionType.INSPECT_SCREEN.value, ActionType.GET_ACTIVE_WINDOW.value],
+                    try:
+                        platform_str = env.payload.get("platform", PlatformType.TEST_FAKE.value)
+                        platform_val = PlatformType(platform_str)
+                        supported = [
+                            ActionType(a)
+                            for a in env.payload.get(
+                                "supported_actions",
+                                [ActionType.INSPECT_SCREEN.value, ActionType.GET_ACTIVE_WINDOW.value],
+                            )
+                        ]
+                    except (TypeError, ValueError) as exc:
+                        err = ProtocolError(
+                            ErrorCode.INVALID_ENVELOPE,
+                            f"Invalid AUTH_HELLO platform or supported_actions: {exc}",
+                            correlation_id=env.correlation_id,
                         )
-                    ]
+                        audit.record("auth_failed", err.to_payload())
+                        await websocket.send_json(
+                            _make_envelope(
+                                MessageType.ERROR,
+                                "unauthenticated",
+                                env.device_id,
+                                env.correlation_id,
+                                err.to_payload(),
+                            )
+                        )
+                        await websocket.close(code=4401)
+                        return
+
                     session = SessionInfo(
                         session_id=session_id,
                         device_id=env.device_id,
-                        platform=PlatformType(platform_str),
+                        platform=platform_val,
                         pairing_state=PairingState.PAIRED,
                         execution_mode=ExecutionMode.DRY_RUN,
                         supported_actions=supported,
@@ -350,9 +390,13 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                                     session.device_id,
                                     env.correlation_id,
                                     {
+                                        "task_id": action.action_id,
+                                        "session_id": session.session_id,
                                         "state": TaskState.WAITING_FOR_APPROVAL.value,
-                                        "action_id": action.action_id,
-                                        "required_approval_digest": decision.required_approval_digest,
+                                        "previous_state": TaskState.POLICY_VALIDATION.value,
+                                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                                        "correlation_id": env.correlation_id,
+                                        "reason": f"approval_digest:{decision.required_approval_digest}",
                                     },
                                 )
                             )

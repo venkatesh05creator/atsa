@@ -7,7 +7,7 @@ from pathlib import Path
 from brain.memory.store import MemoryEngine
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCAN_DIRS = ("services", "apps", "packages", "storage", "docs", "crates")
+SCAN_DIRS = ("services", "apps", "packages", "storage", "docs", "crates", "tests")
 SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
     re.compile(r"AIza[0-9A-Za-z\-_]{35}"),
@@ -80,3 +80,10 @@ def test_release_artifact_integrity_manifest(tmp_path: Path) -> None:
     # Tamper with artifact -> digest mismatch detected
     (artifact_dir / "schemas.json").write_text('{"version":"9.9.9"}', encoding="utf-8")
     assert _compute_manifest(artifact_dir) != baseline
+
+
+def test_secret_patterns_match_all_private_key_headers() -> None:
+    prefixes = ("", "RSA ", "EC ", "OPENSSH ")
+    for prefix in prefixes:
+        sample = f"-----BEGIN {prefix}PRIVATE" + " KEY-----"
+        assert any(pat.search(sample) for pat in SECRET_PATTERNS), f"Missed {sample}"

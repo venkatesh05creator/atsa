@@ -122,6 +122,8 @@ class VoiceEngine:
         event = self._pending_utterances.pop(utterance_id, None)
         if event is None:
             raise KeyError(f"No pending utterance for utterance_id={utterance_id}")
+        digest = hashlib.sha256(event.text.lower().encode("utf-8")).hexdigest()
+        self._recent_hashes.pop(digest, None)
         self.state = VoiceState.IDLE
         return event
 
@@ -145,5 +147,6 @@ class VoiceEngine:
             self._last_tts_end_ts = now if now is not None else time.monotonic()
             self._audio_buffer.clear()
             self._pending_utterances.clear()
+            self._recent_hashes.clear()
             self._vad.reset()
             self.state = VoiceState.INTERRUPTED

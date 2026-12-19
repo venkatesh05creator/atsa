@@ -160,7 +160,22 @@ class ActionExecutor:
 
         try:
             evidence = verifier(action, last_result)
-        except Exception as exc:
+        except InterruptedError as exc:
+            sm.interrupt(str(exc))
+            self._audit.record(
+                "action_interrupted",
+                {"task_id": task_id, "action_id": action.action_id, "error": str(exc)},
+            )
+            return ExecutionReport(
+                task_id=task_id,
+                action_id=action.action_id,
+                final_state=sm.state,
+                executed=bool(last_result.get("executed", False)),
+                attempts=attempts,
+                verification_evidence=None,
+                adapter_result={**last_result, "interrupted": str(exc)},
+            )
+        except (TimeoutError, Exception) as exc:
             sm.transition(TaskState.FAILED, reason=f"Verifier error: {exc}")
             self._audit.record(
                 "verification_failed",

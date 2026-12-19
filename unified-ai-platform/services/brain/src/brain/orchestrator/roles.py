@@ -12,7 +12,7 @@ from research.registry import RegisteredTool, ToolRegistry, ToolScope
 
 from ..automation.executor import ActionExecutor
 from ..memory.store import MemoryEngine
-from ..protocol.models import ActionRequest, SessionInfo
+from ..protocol.models import ActionApproval, ActionRequest, SessionInfo
 from .coordinator import Coordinator, OrchestrationResult, PlannedStep
 
 
@@ -86,6 +86,7 @@ class AdvancedCoordinator:
         verifier: Callable[[ActionRequest, dict[str, Any]], Optional[str]],
         granted_tool_scopes: Optional[list[str]] = None,
         mcp_tool_calls: Optional[list[tuple[str, dict[str, Any]]]] = None,
+        approval_provider: Optional[Callable[[Any, ActionRequest], Optional[ActionApproval]]] = None,
     ) -> AdvancedWorkflowResult:
         t0 = time.perf_counter()
         model_calls = 0
@@ -122,6 +123,7 @@ class AdvancedCoordinator:
             session=session,
             adapter=adapter,
             verifier=verifier,
+            approval_provider=approval_provider,
         )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
