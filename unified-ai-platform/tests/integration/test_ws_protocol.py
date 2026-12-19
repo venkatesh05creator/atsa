@@ -52,12 +52,13 @@ def test_ws_authenticated_dry_run_and_approval_flow() -> None:
         assert wait_msg["payload"]["state"] == "WAITING_FOR_APPROVAL"
 
         now = datetime.now(timezone.utc)
+        digest_str = wait_msg["payload"]["reason"].removeprefix("approval_digest:")
         ws.send_json(
             make_raw_envelope(
                 "ACTION_APPROVAL",
                 {
                     "action_id": pay_action["action_id"],
-                    "action_digest": wait_msg["payload"]["required_approval_digest"],
+                    "action_digest": digest_str,
                     "approved": True,
                     "approved_by": "user-test",
                     "approved_at": now.isoformat(),
