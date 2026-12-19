@@ -53,18 +53,25 @@ def test_no_duplicate_transcription_and_no_accidental_auto_submit() -> None:
 
     assert compute_pcm16_rms(_quiet_frame()) == 0.0
     assert engine.feed_audio_frame(_loud_frame(), now=10.0) is True
-    first = engine.finalize_utterance()
+    first = engine.finalize_utterance(now=10.5)
     assert first is not None
     assert first.auto_submitted is False
     assert first.duplicate_suppressed is False
     assert engine.state == VoiceState.PENDING_CONFIRMATION
 
-    # Duplicate utterance suppressed
+    # Duplicate utterance suppressed within TTL
     engine.start_listening()
     engine.feed_audio_frame(_loud_frame(), now=11.0)
-    dup = engine.finalize_utterance()
+    dup = engine.finalize_utterance(now=11.5)
     assert dup is not None
     assert dup.duplicate_suppressed is True
+
+    # Same utterance accepted after TTL expires
+    engine.start_listening()
+    engine.feed_audio_frame(_loud_frame(), now=20.0)
+    after_ttl = engine.finalize_utterance(now=20.5)
+    assert after_ttl is not None
+    assert after_ttl.duplicate_suppressed is False
 
 
 def test_no_tts_self_triggering_during_cooldown_and_immediate_interrupt() -> None:

@@ -71,3 +71,17 @@ def test_unsupported_device_capability_rejected() -> None:
     with pytest.raises(ProtocolError) as exc:
         engine.evaluate(action, session)
     assert exc.value.error_code == ErrorCode.UNSUPPORTED_ACTION
+
+
+def test_live_action_rejected_in_dry_run_session() -> None:
+    engine = PolicyEngine()
+    session = make_session()
+    raw = make_raw_action(action_type="CLICK_ELEMENT", risk_category="LOW_IMPACT")
+    raw["execution_mode"] = "live"
+    from brain.protocol.digest import compute_action_digest
+
+    raw["action_digest"] = compute_action_digest(raw)
+    action = ActionRequest.model_validate(raw)
+
+    decision = engine.evaluate(action, session)
+    assert decision.decision == PolicyDecisionType.DENY

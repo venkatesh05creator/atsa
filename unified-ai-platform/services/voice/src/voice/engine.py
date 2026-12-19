@@ -22,12 +22,14 @@ class VoiceEngine:
         vad: Optional[EnergyVad] = None,
         auto_submit: bool = False,
         echo_cooldown_seconds: float = 0.35,
+        dedup_window_seconds: float = 5.0,
     ) -> None:
         self._stt = stt
         self._tts = tts
         self._vad = vad or EnergyVad()
         self._auto_submit = auto_submit
         self._echo_cooldown = echo_cooldown_seconds
+        self._dedup_window = dedup_window_seconds
 
         self.state = VoiceState.IDLE
         self._microphone_authorized = False
@@ -35,7 +37,7 @@ class VoiceEngine:
         self._last_tts_end_ts = 0.0
         self._audio_buffer = bytearray()
         self._pending_utterances: dict[str, TranscriptEvent] = {}
-        self._recent_hashes: set[str] = set()
+        self._recent_hashes: dict[str, float] = {}
 
     def set_microphone_permission(self, authorized: bool) -> None:
         self._microphone_authorized = authorized
@@ -66,8 +68,8 @@ class VoiceEngine:
             return True
         return False
 
-    def finalize_utterance(self) -> Optional[TranscriptEvent]:
-        """Transcribe buffered speech with deduplication and anti-auto-submit gate."""
+    def finalize_utterance(self, *, now: Optional[float] = None) -> Optional[TranscriptEvent]:
+        """Transcribe buffered speech with TTL-bounded deduplication and anti-auto-submit gate."""
         if not self._audio_buffer:
             return None
 
@@ -80,6 +82,10 @@ class VoiceEngine:
             self.state = VoiceState.IDLE
             return None
 
+        current = now if now is not None else time.monotonic()
+        self._recent_hashes = {
+            h: ts for h, ts in self._recent_hashes.items() if (current - ts) < self._dedup_window
+        }
         digest = hashlib.sha256(text.lower().encode("utf-8")).hexdigest()
         if digest in self._recent_hashes:
             self.state = VoiceState.IDLE
@@ -91,7 +97,7 @@ class VoiceEngine:
                 duplicate_suppressed=True,
             )
 
-        self._recent_hashes.add(digest)
+        self._recent_hashes[digest] = current
         utt_id = f"utt-{uuid.uuid4().hex[:8]}"
         event = TranscriptEvent(
             utterance_id=utt_id,

@@ -78,6 +78,29 @@ def test_executor_fails_when_verification_evidence_missing() -> None:
     assert report.final_state == TaskState.FAILED
 
 
+def test_executor_handles_verifier_exception_gracefully() -> None:
+    executor = ActionExecutor(
+        policy=PolicyEngine(),
+        audit=AuditLogger(),
+        approvals=ApprovalManager(),
+    )
+    session = make_session()
+    action = ActionRequest.model_validate(make_raw_action())
+
+    def _boom(a, res):
+        raise RuntimeError("OCR crash")
+
+    report = executor.run_action(
+        task_id="t-boom",
+        action=action,
+        session=session,
+        adapter=_StubAdapter(),
+        verifier=_boom,
+    )
+    assert report.final_state == TaskState.FAILED
+    assert "OCR crash" in report.adapter_result.get("verifier_error", "")
+
+
 def test_approval_manager_expiry_and_denial() -> None:
     mgr = ApprovalManager(default_ttl_seconds=60)
     action = ActionRequest.model_validate(make_raw_action(action_type="CLICK_ELEMENT", risk_category="HIGH_IMPACT"))

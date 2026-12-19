@@ -158,7 +158,24 @@ class ActionExecutor:
         sm.transition(TaskState.OBSERVING)
         sm.transition(TaskState.VERIFYING)
 
-        evidence = verifier(action, last_result)
+        try:
+            evidence = verifier(action, last_result)
+        except Exception as exc:
+            sm.transition(TaskState.FAILED, reason=f"Verifier error: {exc}")
+            self._audit.record(
+                "verification_failed",
+                {"task_id": task_id, "action_id": action.action_id, "error": str(exc)},
+            )
+            return ExecutionReport(
+                task_id=task_id,
+                action_id=action.action_id,
+                final_state=sm.state,
+                executed=bool(last_result.get("executed", False)),
+                attempts=attempts,
+                verification_evidence=None,
+                adapter_result={**last_result, "verifier_error": str(exc)},
+            )
+
         if not evidence or not evidence.strip():
             sm.transition(TaskState.FAILED, reason="Missing post-action verification evidence")
             self._audit.record("verification_failed", {"task_id": task_id, "action_id": action.action_id})

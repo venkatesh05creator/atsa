@@ -2,6 +2,8 @@
 
 import pytest
 
+pytest.importorskip("win_client")
+
 from win_client.accessibility import read_foreground_accessibility_tree
 from win_client.capture import capture_screen
 from win_client.emergency_stop import EmergencyStopController

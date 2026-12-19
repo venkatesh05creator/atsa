@@ -12,6 +12,7 @@ from ..automation.executor import ActionExecutor, ExecutionAdapter, ExecutionRep
 from ..memory.store import MemoryEngine
 from ..protocol.digest import compute_action_digest
 from ..protocol.models import (
+    ActionApproval,
     ActionRequest,
     ActionType,
     ApprovalStatus,
@@ -129,6 +130,7 @@ class Coordinator:
         session: SessionInfo,
         adapter: ExecutionAdapter,
         verifier: Callable[[ActionRequest, dict[str, Any]], Optional[str]],
+        approval_provider: Optional[Callable[[ExecutionReport, ActionRequest], Optional[ActionApproval]]] = None,
     ) -> OrchestrationResult:
         intent = self._intent_parser.parse(user_request)
         if intent == IntentKind.UNSUPPORTED or not steps:
@@ -141,13 +143,25 @@ class Coordinator:
 
         reports: list[ExecutionReport] = []
         for step in steps:
+            step_task_id = f"{task_id}:{step.step_id}"
             report = self._executor.run_action(
-                task_id=f"{task_id}:{step.step_id}",
+                task_id=step_task_id,
                 action=step.action,
                 session=session,
                 adapter=adapter,
                 verifier=verifier,
             )
+            if report.final_state == TaskState.WAITING_FOR_APPROVAL and approval_provider is not None:
+                approval = approval_provider(report, step.action)
+                if approval is not None:
+                    report = self._executor.run_action(
+                        task_id=step_task_id,
+                        action=step.action,
+                        session=session,
+                        adapter=adapter,
+                        verifier=verifier,
+                        approval=approval,
+                    )
             reports.append(report)
             if report.final_state != TaskState.COMPLETED:
                 return OrchestrationResult(
