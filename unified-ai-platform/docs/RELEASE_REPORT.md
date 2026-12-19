@@ -11,5 +11,5 @@
 | **LINUX** | `apps/linux` (Rust X11/Wayland/AT-SPI crate) | Source & unit tests authored (`lib.rs`). | Compilation & X11/Wayland desktop testing pending Linux host. |
 
 ## Update Integrity Strategy
-- Release artifacts are hashed with deterministic SHA-256 manifests (`sha256` over sorted relative paths) and verified before applying updates.
+- Automated test `test_release_artifact_integrity_manifest` verifies deterministic SHA-256 manifest generation and tamper detection on a test bundle; production signed release packaging is a deployment-pipeline step.
 - Secret scanning across `services/`, `apps/`, `packages/`, `storage/`, and `tests/` enforces zero hardcoded API keys or credentials.

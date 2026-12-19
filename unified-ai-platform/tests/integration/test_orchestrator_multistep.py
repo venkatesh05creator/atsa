@@ -6,7 +6,7 @@ from brain.memory.store import MemoryEngine
 from brain.orchestrator.coordinator import Coordinator, PlannedStep, TaskPlanner
 from brain.policy.audit import AuditLogger
 from brain.policy.engine import PolicyEngine
-from brain.protocol.models import ActionRequest, ActionType, RiskCategory
+from brain.protocol.models import ActionRequest, ActionType, PermissionContext, RiskCategory
 from brain.protocol.state_machine import TaskState
 from tests.fixtures.protocol_fixtures import make_session
 
@@ -33,11 +33,17 @@ def test_multistep_orchestration_completes_only_with_verified_steps() -> None:
         session = make_session()
         adapter = _DryRunAdapter()
 
+        perms = PermissionContext(
+            granted_scopes=["screen.read", "input.write"],
+            screen_capture_authorized=True,
+            input_authorized=True,
+        )
         step1 = PlannedStep(
             step_id="s1",
             action=planner.build_action(
                 session=session,
                 action_type=ActionType.GET_ACTIVE_WINDOW,
+                permission_context=perms,
                 risk_category=RiskCategory.READ_ONLY,
             ),
         )
@@ -48,6 +54,7 @@ def test_multistep_orchestration_completes_only_with_verified_steps() -> None:
                 action_type=ActionType.CLICK_ELEMENT,
                 target_application="Notepad",
                 target_element="Save",
+                permission_context=perms,
                 risk_category=RiskCategory.LOW_IMPACT,
             ),
         )
@@ -86,6 +93,11 @@ def test_multistep_orchestration_does_not_fabricate_success_when_step_fails() ->
             action=planner.build_action(
                 session=session,
                 action_type=ActionType.INSPECT_SCREEN,
+                permission_context=PermissionContext(
+                    granted_scopes=["screen.read"],
+                    screen_capture_authorized=True,
+                    input_authorized=False,
+                ),
                 risk_category=RiskCategory.READ_ONLY,
             ),
         )

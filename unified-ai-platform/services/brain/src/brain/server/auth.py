@@ -15,6 +15,6 @@ class SessionAuthManager:
         return self._token
 
     def verify(self, candidate: str | None) -> bool:
-        if not candidate or not isinstance(candidate, str):
+        if not candidate or not isinstance(candidate, str) or not candidate.isascii():
             return False
         return hmac.compare_digest(self._token, candidate)

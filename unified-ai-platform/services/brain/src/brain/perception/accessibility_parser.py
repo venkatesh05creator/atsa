@@ -50,7 +50,7 @@ def parse_accessibility_tree(root: Any) -> tuple[list[ScreenElement], str]:
     _visit(root, 0)
 
     digest_payload = [
-        (e.name, e.control_type, e.automation_id, e.is_enabled, e.bounds)
+        (e.name, e.control_type, e.automation_id, e.is_enabled, e.bounds, e.depth)
         for e in elements
     ]
     structural_hash = hashlib.sha256(

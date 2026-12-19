@@ -33,6 +33,15 @@ def identify_element(
 
     if text:
         needle = text.strip().lower()
+        if not needle:
+            return ElementMatch(
+                found=False,
+                source="none",
+                confidence=0.0,
+                bounds=None,
+                center=None,
+                matched_text="",
+            )
         # 1. Exact UIA name match
         for el in observation.elements:
             if el.is_password:

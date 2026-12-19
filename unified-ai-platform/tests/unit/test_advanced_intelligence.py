@@ -9,7 +9,7 @@ from brain.orchestrator.coordinator import PlannedStep, TaskPlanner
 from brain.orchestrator.roles import AdvancedCoordinator, McpToolBridge
 from brain.policy.audit import AuditLogger
 from brain.policy.engine import PolicyEngine
-from brain.protocol.models import ActionRequest, ActionType, RiskCategory
+from brain.protocol.models import ActionRequest, ActionType, PermissionContext, RiskCategory
 from model_router.contracts import ModelCapability, ModelDescriptor, ProviderRequest, ProviderResponse
 from model_router.router import ModelRouter
 from research.registry import ToolRegistry, ToolScope
@@ -80,6 +80,11 @@ def test_advanced_workflow_uses_memory_mcp_policy_and_measures_metrics() -> None
             action=planner.build_action(
                 session=session,
                 action_type=ActionType.GET_ACTIVE_WINDOW,
+                permission_context=PermissionContext(
+                    granted_scopes=["screen.read"],
+                    screen_capture_authorized=True,
+                    input_authorized=False,
+                ),
                 risk_category=RiskCategory.READ_ONLY,
             ),
         )
@@ -112,6 +117,6 @@ def test_advanced_workflow_uses_memory_mcp_policy_and_measures_metrics() -> None
         assert res.injected_memory_count >= 1
         assert res.metrics.model_invocations == 1
         assert res.metrics.duration_ms >= 0.0
-        assert res.metrics.estimated_cost_inr == 0.0
+        assert res.metrics.estimated_cost_inr is None
     finally:
         mem.close()

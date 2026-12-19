@@ -56,7 +56,16 @@ class ModelRouter:
         used_fallback = False
         active_request = request
 
-        for idx, adapter in enumerate(self._adapters):
+        # Prefer adapters offering free-tier models for the requested capability first
+        ordered_adapters = sorted(
+            self._adapters,
+            key=lambda a: not any(
+                m.is_free_tier and request.required_capability in m.capabilities
+                for m in a.models
+            ),
+        )
+
+        for idx, adapter in enumerate(ordered_adapters):
             quota = self._quotas[adapter.provider_id]
             if not adapter.authenticated:
                 errors.append(f"{adapter.provider_id}: unauthenticated")

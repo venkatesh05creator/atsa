@@ -28,13 +28,16 @@ def make_session(
         platform=PlatformType.TEST_FAKE,
         pairing_state=PairingState.PAIRED,
         execution_mode=ExecutionMode.DRY_RUN,
-        supported_actions=supported_actions
-        or [
-            ActionType.INSPECT_SCREEN,
-            ActionType.GET_ACTIVE_WINDOW,
-            ActionType.CLICK_ELEMENT,
-            ActionType.TYPE_TEXT,
-        ],
+        supported_actions=(
+            supported_actions
+            if supported_actions is not None
+            else [
+                ActionType.INSPECT_SCREEN,
+                ActionType.GET_ACTIVE_WINDOW,
+                ActionType.CLICK_ELEMENT,
+                ActionType.TYPE_TEXT,
+            ]
+        ),
         authenticated=authenticated,
     )
 

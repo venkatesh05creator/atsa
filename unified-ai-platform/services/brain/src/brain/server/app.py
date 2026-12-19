@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from ..memory.store import MemoryEngine
 from ..policy.audit import AuditLogger
@@ -197,8 +197,17 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         for sm in app.state.tasks.values():
             sm.interrupt("Dashboard emergency stop")
             interrupted.append(sm.task_id)
-        audit.record("dashboard_emergency_stop", {"interrupted_tasks": interrupted})
-        return {"status": "INTERRUPTED", "interrupted_tasks": interrupted}
+        cancelled_approvals = list(app.state.pending_actions.keys())
+        app.state.pending_actions.clear()
+        audit.record(
+            "dashboard_emergency_stop",
+            {"interrupted_tasks": interrupted, "cancelled_approvals": cancelled_approvals},
+        )
+        return {
+            "status": "INTERRUPTED",
+            "interrupted_tasks": interrupted,
+            "cancelled_approvals": cancelled_approvals,
+        }
 
     @app.websocket("/ws")
     async def websocket_endpoint(websocket: WebSocket) -> None:
@@ -296,6 +305,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     for sm in app.state.tasks.values():
                         if sm.session_id == session.session_id:
                             sm.interrupt("Emergency stop activated")
+                    for aid, act in list(app.state.pending_actions.items()):
+                        if act.session_id == session.session_id:
+                            app.state.pending_actions.pop(aid, None)
                     audit.record("emergency_stop", {"session_id": session.session_id})
                     await websocket.send_json(
                         _make_envelope(
@@ -376,7 +388,14 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
                 if env.message_type == MessageType.ACTION_APPROVAL:
                     try:
-                        approval = ActionApproval.model_validate(env.payload)
+                        try:
+                            approval = ActionApproval.model_validate(env.payload)
+                        except ValidationError as exc:
+                            raise ProtocolError(
+                                ErrorCode.INVALID_ENVELOPE,
+                                f"Invalid ACTION_APPROVAL payload: {exc.errors()[0]['msg']}",
+                                correlation_id=env.correlation_id,
+                            ) from exc
                         pending = app.state.pending_actions.get(approval.action_id)
                         if pending is None:
                             raise ProtocolError(

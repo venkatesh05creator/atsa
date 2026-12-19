@@ -21,7 +21,7 @@ class WorkflowMetrics:
     duration_ms: float
     model_invocations: int
     steps_executed: int
-    estimated_cost_inr: float = 0.0
+    estimated_cost_inr: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,7 @@ class AdvancedCoordinator:
         notes: list[str] = []
 
         # 1. Context-aware memory retrieval
-        relevant_mem = self._memory.retrieve(session_id=session.session_id)
+        relevant_mem = self._memory.retrieve(session_id=session.session_id, scope="session")
         relevant_mem.extend(self._memory.retrieve(scope="long_term"))
 
         # 2. Optional ResearchRole via permission-checked MCP/ToolRegistry
@@ -130,8 +130,8 @@ class AdvancedCoordinator:
             metrics=WorkflowMetrics(
                 duration_ms=elapsed_ms,
                 model_invocations=model_calls,
-                steps_executed=len(orch.step_reports),
-                estimated_cost_inr=0.0,
+                steps_executed=sum(1 for r in orch.step_reports if r.attempts > 0),
+                estimated_cost_inr=None,
             ),
             injected_memory_count=len(relevant_mem),
             research_notes=notes,

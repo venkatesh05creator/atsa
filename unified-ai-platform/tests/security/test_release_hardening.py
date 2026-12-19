@@ -7,11 +7,11 @@ from pathlib import Path
 from brain.memory.store import MemoryEngine
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCAN_DIRS = ("services", "packages", "storage", "docs", "crates")
+SCAN_DIRS = ("services", "apps", "packages", "storage", "docs", "crates")
 SECRET_PATTERNS = (
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
     re.compile(r"AIza[0-9A-Za-z\-_]{35}"),
-    re.compile(r"-----BEGIN (RSA|EC|OPENSSH|PRIVATE) KEY-----"),
+    re.compile(r"-----BEGIN (?:(?:RSA|EC|OPENSSH) )?PRIVATE KEY-----"),
 )
 
 
@@ -31,7 +31,9 @@ def test_no_hardcoded_secrets_in_repository_sources() -> None:
         if not base.exists():
             continue
         for file_path in base.rglob("*"):
-            if not file_path.is_file() or "__pycache__" in file_path.parts:
+            if not file_path.is_file() or any(
+                part in file_path.parts for part in ("__pycache__", "node_modules", ".venv", "dist")
+            ):
                 continue
             try:
                 content = file_path.read_text(encoding="utf-8")
