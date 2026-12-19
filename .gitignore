@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / Web
+node_modules/
+unified-ai-platform/apps/web/dist/
+
+# Rust / Android
+target/
+.gradle/
+build/
+
+# Local DBs & Secrets
+*.db
+*.sqlite
+.env
+.env.*
