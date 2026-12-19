@@ -144,13 +144,19 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _require_bearer(authorization)
-        pending = app.state.pending_actions.pop(action_id, None)
+        pending = app.state.pending_actions.get(action_id)
         if pending is None:
             raise HTTPException(status_code=404, detail="Pending approval not found")
+        now = datetime.now(timezone.utc)
+        exp = pending.expiry if pending.expiry.tzinfo else pending.expiry.replace(tzinfo=timezone.utc)
+        if now >= exp:
+            app.state.pending_actions.pop(action_id, None)
+            raise HTTPException(status_code=410, detail="Pending approval has expired")
         audit.record(
             "dashboard_approval_decision",
             {"action_id": action_id, "approved": body.approved, "approved_by": body.approved_by},
         )
+        app.state.pending_actions.pop(action_id, None)
         return {
             "action_id": action_id,
             "approved": body.approved,
@@ -297,7 +303,15 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                             session.session_id,
                             session.device_id,
                             env.correlation_id,
-                            {"state": TaskState.INTERRUPTED.value, "reason": "Emergency stop activated"},
+                            {
+                                "task_id": env.payload.get("task_id", "session"),
+                                "session_id": session.session_id,
+                                "state": TaskState.INTERRUPTED.value,
+                                "previous_state": None,
+                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                                "correlation_id": env.correlation_id,
+                                "reason": "Emergency stop activated",
+                            },
                         )
                     )
                     continue

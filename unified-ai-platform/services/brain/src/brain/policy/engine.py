@@ -163,6 +163,15 @@ class PolicyEngine:
                 required_approval_digest=expected_digest,
             )
 
+        if session.execution_mode == ExecutionMode.DRY_RUN and action.execution_mode == ExecutionMode.LIVE:
+            return PolicyDecision(
+                action_id=action.action_id,
+                decision=PolicyDecisionType.DENY,
+                effective_risk_category=RiskCategory.FORBIDDEN,
+                reason="LIVE action rejected in a dry_run session.",
+                evaluated_at=current_time,
+            )
+
         # Dry-run or low-impact/read-only permitted actions
         if action.execution_mode == ExecutionMode.LIVE and action.approval_status == ApprovalStatus.DENIED:
             return PolicyDecision(
