@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://asta.local/schemas/1.0.0/task_state.schema.json",
+  "title": "Task State Machine",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "task_id",
+    "session_id",
+    "state",
+    "previous_state",
+    "updated_at",
+    "correlation_id"
+  ],
+  "properties": {
+    "task_id": { "type": "string", "minLength": 1 },
+    "session_id": { "type": "string", "minLength": 1 },
+    "state": {
+      "type": "string",
+      "enum": [
+        "IDLE",
+        "RECEIVED",
+        "UNDERSTANDING",
+        "CONTEXT_COLLECTION",
+        "PERCEPTION",
+        "PLANNING",
+        "POLICY_VALIDATION",
+        "WAITING_FOR_APPROVAL",
+        "EXECUTING",
+        "OBSERVING",
+        "VERIFYING",
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "INTERRUPTED"
+      ]
+    },
+    "previous_state": {
+      "type": ["string", "null"],
+      "enum": [
+        null,
+        "IDLE",
+        "RECEIVED",
+        "UNDERSTANDING",
+        "CONTEXT_COLLECTION",
+        "PERCEPTION",
+        "PLANNING",
+        "POLICY_VALIDATION",
+        "WAITING_FOR_APPROVAL",
+        "EXECUTING",
+        "OBSERVING",
+        "VERIFYING",
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "INTERRUPTED"
+      ]
+    },
+    "updated_at": { "type": "string", "format": "date-time" },
+    "correlation_id": { "type": "string", "minLength": 1 },
+    "verification_evidence": { "type": ["string", "null"] },
+    "reason": { "type": ["string", "null"] }
+  }
+}

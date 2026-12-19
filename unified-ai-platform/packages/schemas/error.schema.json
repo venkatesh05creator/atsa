@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://asta.local/schemas/1.0.0/error.schema.json",
+  "title": "Typed Error Payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "error_code",
+    "message",
+    "retryable",
+    "correlation_id"
+  ],
+  "properties": {
+    "error_code": {
+      "type": "string",
+      "enum": [
+        "INVALID_ENVELOPE",
+        "UNSUPPORTED_PROTOCOL_VERSION",
+        "UNKNOWN_SECURITY_FIELD",
+        "AUTH_REQUIRED",
+        "AUTH_FAILED",
+        "INVALID_STATE_TRANSITION",
+        "POLICY_DENIED",
+        "APPROVAL_REQUIRED",
+        "APPROVAL_EXPIRED",
+        "APPROVAL_MISMATCH",
+        "UNSUPPORTED_ACTION",
+        "INTERRUPTED",
+        "INTERNAL_ERROR"
+      ]
+    },
+    "message": { "type": "string", "minLength": 1 },
+    "retryable": { "type": "boolean" },
+    "correlation_id": { "type": "string", "minLength": 1 },
+    "details": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}
