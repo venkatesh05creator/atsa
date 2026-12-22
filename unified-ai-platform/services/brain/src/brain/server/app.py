@@ -2,27 +2,39 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ValidationError
 
+from model_router.contracts import ModelCapability, NoAvailableProviderError, ProviderRequest
+from model_router.http_adapters import GeminiAdapter, OpenAICompatibleAdapter
+from model_router.router import ModelRouter
+
 from ..memory.store import MemoryEngine
 from ..policy.audit import AuditLogger
 from ..policy.engine import PolicyEngine
+from ..protocol.digest import compute_action_digest
 from ..protocol.errors import ErrorCode, ProtocolError
 from ..protocol.models import (
     ActionApproval,
+    ActionRequest,
     ActionType,
+    ApprovalStatus,
     ExecutionMode,
+    MandatoryApprovalReason,
     MessageType,
     PairingState,
+    PermissionContext,
     PlatformType,
     PolicyDecisionType,
+    RiskCategory,
     SessionInfo,
     SUPPORTED_PROTOCOL_VERSION,
 )
@@ -38,6 +50,25 @@ class TaskSubmitBody(BaseModel):
 class ApprovalDecisionBody(BaseModel):
     approved: bool
     approved_by: str = "dashboard_user"
+
+
+class ProviderRegisterBody(BaseModel):
+    provider_id: str
+    kind: str  # "gemini" | "openai_compatible"
+    model_id: str
+    base_url: str = ""
+    api_key: str = ""
+    is_free_tier: bool = True
+    request_limit: int = 100
+
+
+class ScreenPermissionBody(BaseModel):
+    authorized: bool
+
+
+class ExecutionModeBody(BaseModel):
+    execution_mode: str  # "dry_run" | "live"
+    confirmed: bool = False
 
 
 def _make_envelope(
@@ -79,9 +110,49 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     app.state.audit = audit
     app.state.policy = policy
     app.state.memory = memory
+    app.state.router = ModelRouter()
+    app.state.provider_meta: list[dict[str, Any]] = []
+    app.state.screen_capture_authorized = False
+    app.state.execution_mode = ExecutionMode.DRY_RUN
     app.state.tasks: dict[str, TaskStateMachine] = {}
+    app.state.task_summaries: dict[str, str] = {}
+    app.state.action_to_task: dict[str, str] = {}
     app.state.pending_actions: dict[str, Any] = {}
     app.state.devices: dict[str, dict[str, Any]] = {}
+    app.state.ws_clients: set[WebSocket] = set()
+
+    async def _broadcast_update(
+        task_id: str,
+        state_val: str,
+        reason: str = "",
+        previous_state: str | None = None,
+        correlation_id: str = "dashboard",
+    ) -> None:
+        if not app.state.ws_clients:
+            return
+        msg = _make_envelope(
+            MessageType.TASK_STATE_UPDATE,
+            "dashboard-session",
+            "brain-server",
+            correlation_id,
+            {
+                "task_id": task_id,
+                "session_id": "dashboard-session",
+                "state": state_val,
+                "previous_state": previous_state,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "correlation_id": correlation_id,
+                "reason": reason,
+            },
+        )
+        dead: list[WebSocket] = []
+        for ws in list(app.state.ws_clients):
+            try:
+                await ws.send_json(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            app.state.ws_clients.discard(ws)
 
     def _require_bearer(authorization: str | None) -> None:
         if not authorization or not authorization.startswith("Bearer "):
@@ -99,7 +170,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         _require_bearer(authorization)
         return {
             "protocol_version": SUPPORTED_PROTOCOL_VERSION,
-            "execution_mode": ExecutionMode.DRY_RUN.value,
+            "execution_mode": app.state.execution_mode.value,
+            "screen_capture_authorized": app.state.screen_capture_authorized,
             "devices": list(app.state.devices.values()),
             "tasks": [
                 {
@@ -107,6 +179,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     "session_id": sm.session_id,
                     "state": sm.state.value,
                     "updated_at": sm.updated_at.isoformat(),
+                    "summary": app.state.task_summaries.get(sm.task_id) or sm.verification_evidence,
                 }
                 for sm in app.state.tasks.values()
             ],
@@ -131,12 +204,109 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         _require_bearer(authorization)
         task_id = f"task-{uuid.uuid4().hex[:8]}"
-        sm = TaskStateMachine(task_id, "dashboard-session", str(uuid.uuid4()))
+        corr_id = str(uuid.uuid4())
+        sm = TaskStateMachine(task_id, "dashboard-session", corr_id)
         sm.transition(TaskState.RECEIVED)
         sm.transition(TaskState.UNDERSTANDING)
+        sm.transition(TaskState.CONTEXT_COLLECTION)
+        sm.transition(TaskState.PERCEPTION)
+        sm.transition(TaskState.PLANNING)
+        sm.transition(TaskState.POLICY_VALIDATION)
         app.state.tasks[task_id] = sm
-        audit.record("dashboard_task_submitted", {"task_id": task_id, "prompt_len": len(body.prompt)})
-        return {"task_id": task_id, "state": sm.state.value}
+
+        lower = body.prompt.strip().lower()
+        mandatory_reason: MandatoryApprovalReason | None = None
+        if any(k in lower for k in ("pay", "purchase", "buy")):
+            mandatory_reason = MandatoryApprovalReason.PAYMENTS
+        elif any(k in lower for k in ("email", "mail")):
+            mandatory_reason = MandatoryApprovalReason.EMAIL_SENDING
+        elif any(k in lower for k in ("delete", "remove", "rm ")):
+            mandatory_reason = MandatoryApprovalReason.DESTRUCTIVE_FILE_OPERATIONS
+        elif "install" in lower:
+            mandatory_reason = MandatoryApprovalReason.SOFTWARE_INSTALLATION
+
+        if mandatory_reason is not None:
+            now = datetime.now(timezone.utc)
+            raw_act: dict[str, Any] = {
+                "action_id": f"act-{uuid.uuid4().hex[:8]}",
+                "session_id": "dashboard-session",
+                "device_id": "dashboard-web",
+                "protocol_version": SUPPORTED_PROTOCOL_VERSION,
+                "action_type": ActionType.CLICK_ELEMENT.value,
+                "target_application": "DashboardTask",
+                "target_window": None,
+                "target_element": body.prompt[:80],
+                "parameters": {"prompt": body.prompt},
+                "permission_context": PermissionContext(
+                    granted_scopes=["input.write"],
+                    screen_capture_authorized=False,
+                    input_authorized=True,
+                ).model_dump(),
+                "risk_category": RiskCategory.MANDATORY_APPROVAL.value,
+                "approval_status": ApprovalStatus.PENDING.value,
+                "expiry": (now + timedelta(minutes=5)).isoformat(),
+                "correlation_id": corr_id,
+                "execution_mode": ExecutionMode.DRY_RUN.value,
+                "mandatory_approval_reason": mandatory_reason.value,
+            }
+            raw_act["action_digest"] = compute_action_digest(raw_act)
+            act = ActionRequest.model_validate(raw_act)
+            app.state.pending_actions[act.action_id] = act
+            app.state.action_to_task[act.action_id] = task_id
+            sm.transition(TaskState.WAITING_FOR_APPROVAL)
+            summary = f"Approval required ({mandatory_reason.value}) — review in Approvals tab."
+            app.state.task_summaries[task_id] = summary
+            audit.record("dashboard_task_waiting_approval", {"task_id": task_id, "action_id": act.action_id})
+            await _broadcast_update(task_id, sm.state.value, summary, TaskState.POLICY_VALIDATION.value, corr_id)
+            return {"task_id": task_id, "state": sm.state.value, "summary": summary}
+
+        # Safe dry-run / local window inspection / optional configured LLM path
+        sm.transition(TaskState.EXECUTING, policy_approved=True)
+        sm.transition(TaskState.OBSERVING)
+        sm.transition(TaskState.VERIFYING)
+
+        win_context = ""
+        try:
+            # pyrefly: ignore[missing-import]
+            from win_client.window import get_active_window
+
+            win = get_active_window()
+            if win is not None:
+                win_context = f"Active window: '{win.title}' ({win.process_name})"
+        except Exception:
+            pass
+
+        if app.state.provider_meta:
+            try:
+                llm_resp = app.state.router.route(
+                    ProviderRequest(
+                        prompt=body.prompt.strip(),
+                        required_capability=ModelCapability.TEXT_PLANNING,
+                        context_summary=win_context,
+                    )
+                )
+                evidence = f"[{llm_resp.provider_id}/{llm_resp.model_id}] {llm_resp.text}"
+            except NoAvailableProviderError as exc:
+                evidence = f"No configured AI provider succeeded: {exc}"
+        elif any(k in lower for k in ("window", "screen", "active")) and win_context:
+            evidence = win_context
+        else:
+            evidence = (
+                f"Processed in dry_run mode: '{body.prompt.strip()}' "
+                "(configure a free-tier provider in Providers tab for live LLM replies)"
+            )
+
+        sm.transition(TaskState.COMPLETED, verification_evidence=evidence)
+        app.state.task_summaries[task_id] = evidence
+        memory.store(
+            scope="session",
+            session_id="dashboard-session",
+            category="task_summary",
+            content=evidence,
+        )
+        audit.record("dashboard_task_completed", {"task_id": task_id, "evidence": evidence})
+        await _broadcast_update(task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id)
+        return {"task_id": task_id, "state": sm.state.value, "summary": evidence}
 
     @app.post("/api/approvals/{action_id}/decide")
     async def decide_approval(
@@ -158,11 +328,170 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             {"action_id": action_id, "approved": body.approved, "approved_by": body.approved_by},
         )
         app.state.pending_actions.pop(action_id, None)
+        linked_task_id = app.state.action_to_task.pop(action_id, None)
+        if linked_task_id and linked_task_id in app.state.tasks:
+            sm = app.state.tasks[linked_task_id]
+            if sm.state == TaskState.WAITING_FOR_APPROVAL:
+                if body.approved:
+                    sm.transition(TaskState.EXECUTING, policy_approved=True)
+                    sm.transition(TaskState.OBSERVING)
+                    sm.transition(TaskState.VERIFYING)
+                    ev = f"Approved by {body.approved_by} (dry_run simulated execution)"
+                    sm.transition(TaskState.COMPLETED, verification_evidence=ev)
+                    app.state.task_summaries[linked_task_id] = ev
+                    await _broadcast_update(linked_task_id, sm.state.value, ev, TaskState.VERIFYING.value)
+                else:
+                    sm.transition(TaskState.CANCELLED, reason=f"Denied by {body.approved_by}")
+                    app.state.task_summaries[linked_task_id] = f"Denied by {body.approved_by}"
+                    await _broadcast_update(
+                        linked_task_id, sm.state.value, f"Denied by {body.approved_by}", TaskState.WAITING_FOR_APPROVAL.value
+                    )
         return {
             "action_id": action_id,
             "approved": body.approved,
             "action_digest": pending.action_digest,
         }
+
+    @app.get("/api/providers")
+    async def list_providers(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_bearer(authorization)
+        items = []
+        for meta in app.state.provider_meta:
+            q = app.state.router.get_quota_state(meta["provider_id"])
+            items.append({
+                **meta,
+                "requests_used": q.requests_used if q else 0,
+                "request_limit": q.request_limit if q else 0,
+                "exhausted": q.exhausted if q else False,
+            })
+        return {"providers": items}
+
+    @app.post("/api/providers")
+    async def register_provider(
+        body: ProviderRegisterBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        if body.kind == "gemini":
+            adapter = GeminiAdapter(
+                provider_id=body.provider_id,
+                model_id=body.model_id,
+                api_key=body.api_key,
+                is_free_tier=body.is_free_tier,
+            )
+        elif body.kind == "openai_compatible":
+            if not body.base_url.strip():
+                raise HTTPException(status_code=400, detail="base_url required for openai_compatible")
+            adapter = OpenAICompatibleAdapter(
+                provider_id=body.provider_id,
+                base_url=body.base_url,
+                model_id=body.model_id,
+                api_key=body.api_key,
+                is_free_tier=body.is_free_tier,
+            )
+        else:
+            raise HTTPException(status_code=400, detail="kind must be 'gemini' or 'openai_compatible'")
+
+        app.state.router.register_provider(adapter, request_limit=body.request_limit)
+        # Never store or return raw api_key in metadata or audit logs (SEC_015, SEC_016)
+        meta = {
+            "provider_id": body.provider_id,
+            "kind": body.kind,
+            "model_id": body.model_id,
+            "is_free_tier": body.is_free_tier,
+            "authenticated": adapter.authenticated,
+        }
+        app.state.provider_meta.append(meta)
+        audit.record("provider_registered", meta)
+        return meta
+
+    @app.post("/api/mode")
+    async def set_execution_mode(
+        body: ExecutionModeBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        if body.execution_mode == ExecutionMode.LIVE.value:
+            if not body.confirmed:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Enabling live mode requires explicit confirmed=true.",
+                )
+            app.state.execution_mode = ExecutionMode.LIVE
+        elif body.execution_mode == ExecutionMode.DRY_RUN.value:
+            app.state.execution_mode = ExecutionMode.DRY_RUN
+        else:
+            raise HTTPException(status_code=400, detail="execution_mode must be 'dry_run' or 'live'")
+        audit.record("execution_mode_changed", {"execution_mode": app.state.execution_mode.value})
+        return {"execution_mode": app.state.execution_mode.value}
+
+    @app.post("/api/screen/permission")
+    async def set_screen_permission(
+        body: ScreenPermissionBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        app.state.screen_capture_authorized = bool(body.authorized)
+        audit.record("screen_capture_permission", {"authorized": app.state.screen_capture_authorized})
+        return {"authorized": app.state.screen_capture_authorized}
+
+    @app.get("/api/screen/preview")
+    async def get_screen_preview(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        if not app.state.screen_capture_authorized:
+            raise HTTPException(
+                status_code=403,
+                detail="Screen capture is OFF. Authorize screen capture first (SEC_007).",
+            )
+        try:
+            # pyrefly: ignore[missing-import]
+            from win_client.accessibility import read_foreground_accessibility_tree
+            # pyrefly: ignore[missing-import]
+            from win_client.capture import capture_screen
+            # pyrefly: ignore[missing-import]
+            from win_client.emergency_stop import EmergencyStopController
+            # pyrefly: ignore[missing-import]
+            from win_client.window import get_active_window
+            from ..perception.accessibility_parser import parse_accessibility_tree
+            from ..perception.coordinates import get_window_dpi_scale
+
+            stop = EmergencyStopController()
+            win = get_active_window()
+            frame = capture_screen(screen_capture_authorized=True, emergency_stop=stop)
+            img = frame.image
+            if img.width > 960:
+                new_h = max(1, int(img.height * (960 / img.width)))
+                img = img.resize((960, new_h))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=70)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+            uia_root = read_foreground_accessibility_tree(
+                screen_capture_authorized=True,
+                emergency_stop=stop,
+                max_depth=2,
+                max_nodes=50,
+            )
+            elements, _ = parse_accessibility_tree(uia_root)
+            redacted_count = sum(1 for e in elements if e.is_password)
+            dpi = get_window_dpi_scale(win.hwnd if win else 0)
+
+            return {
+                "authorized": True,
+                "window_title": win.title if win else "",
+                "process_name": win.process_name if win else "",
+                "dpi_scale": round(dpi, 2),
+                "element_count": len(elements),
+                "redacted_password_count": redacted_count,
+                "image_data_url": f"data:image/jpeg;base64,{b64}",
+                "captured_at": datetime.now(timezone.utc).isoformat(),
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Screen preview unavailable: {exc}") from exc
 
     @app.get("/api/memory")
     async def list_memory(authorization: str | None = Header(default=None)) -> dict[str, Any]:
@@ -200,6 +529,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             interrupted.append(sm.task_id)
         cancelled_approvals = list(app.state.pending_actions.keys())
         app.state.pending_actions.clear()
+        app.state.screen_capture_authorized = False
+        app.state.execution_mode = ExecutionMode.DRY_RUN
         audit.record(
             "dashboard_emergency_stop",
             {"interrupted_tasks": interrupted, "cancelled_approvals": cancelled_approvals},
@@ -312,6 +643,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                         authenticated=True,
                     )
                     audit.record("auth_success", {"session_id": session_id, "device_id": env.device_id})
+                    app.state.ws_clients.add(websocket)
                     await websocket.send_json(
                         _make_envelope(
                             MessageType.AUTH_ACK,
@@ -478,6 +810,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     continue
 
         except WebSocketDisconnect:
+            app.state.ws_clients.discard(websocket)
             return
+        finally:
+            app.state.ws_clients.discard(websocket)
 
     return app

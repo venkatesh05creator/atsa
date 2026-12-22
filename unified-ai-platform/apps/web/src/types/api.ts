@@ -10,6 +10,7 @@ export interface TaskSummary {
   session_id: string;
   state: string;
   updated_at: string;
+  summary?: string | null;
 }
 
 export interface PendingApproval {
@@ -42,4 +43,26 @@ export interface MemoryEntry {
   category: string;
   content: string;
   approved_by_user: boolean;
+}
+
+export interface ProviderInfo {
+  provider_id: string;
+  kind: 'gemini' | 'openai_compatible';
+  model_id: string;
+  is_free_tier: boolean;
+  authenticated: boolean;
+  requests_used: number;
+  request_limit: number;
+  exhausted: boolean;
+}
+
+export interface ScreenPreview {
+  authorized: boolean;
+  window_title: string;
+  process_name: string;
+  dpi_scale: number;
+  element_count: number;
+  redacted_password_count: number;
+  image_data_url: string;
+  captured_at: string;
 }

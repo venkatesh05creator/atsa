@@ -1,4 +1,4 @@
-import type { BackendState, MemoryEntry } from '../types/api';
+import type { BackendState, MemoryEntry, ProviderInfo, ScreenPreview } from '../types/api';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8000';
 
@@ -55,5 +55,41 @@ export class DashboardApiClient {
 
   emergencyStop(): Promise<{ status: string; interrupted_tasks: string[] }> {
     return this.request('/api/emergency-stop', { method: 'POST' });
+  }
+
+  listProviders(): Promise<{ providers: ProviderInfo[] }> {
+    return this.request('/api/providers');
+  }
+
+  registerProvider(body: {
+    provider_id: string;
+    kind: 'gemini' | 'openai_compatible';
+    model_id: string;
+    base_url?: string;
+    api_key?: string;
+    is_free_tier?: boolean;
+  }): Promise<ProviderInfo> {
+    return this.request('/api/providers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  setScreenPermission(authorized: boolean): Promise<{ authorized: boolean }> {
+    return this.request('/api/screen/permission', {
+      method: 'POST',
+      body: JSON.stringify({ authorized }),
+    });
+  }
+
+  fetchScreenPreview(): Promise<ScreenPreview> {
+    return this.request<ScreenPreview>('/api/screen/preview');
+  }
+
+  setExecutionMode(executionMode: 'dry_run' | 'live', confirmed: boolean): Promise<{ execution_mode: 'dry_run' | 'live' }> {
+    return this.request('/api/mode', {
+      method: 'POST',
+      body: JSON.stringify({ execution_mode: executionMode, confirmed }),
+    });
   }
 }
