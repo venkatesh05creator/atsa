@@ -75,6 +75,10 @@ export class DashboardApiClient {
     });
   }
 
+  deleteProvider(providerId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/providers/${encodeURIComponent(providerId)}`, { method: 'DELETE' });
+  }
+
   setScreenPermission(authorized: boolean): Promise<{ authorized: boolean }> {
     return this.request('/api/screen/permission', {
       method: 'POST',

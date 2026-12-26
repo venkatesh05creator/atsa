@@ -33,6 +33,7 @@ class ModelRouter:
         self._quotas: dict[str, QuotaState] = {}
 
     def register_provider(self, adapter: ProviderAdapter, *, request_limit: int = 100) -> None:
+        self._adapters = [a for a in self._adapters if a.provider_id != adapter.provider_id]
         self._adapters.append(adapter)
         self._quotas[adapter.provider_id] = QuotaState(request_limit=request_limit)
 

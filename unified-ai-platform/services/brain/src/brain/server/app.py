@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -140,6 +141,44 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     app.state.pending_actions = pending_actions
     app.state.devices = devices
     app.state.ws_clients = ws_clients
+
+    # Auto-register providers from environment variables (e.g. loaded from gitignored .env)
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        or_model = os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.1-8b-instruct:free").strip()
+        or_adapter = OpenAICompatibleAdapter(
+            provider_id="openrouter-free",
+            base_url="https://openrouter.ai/api/v1",
+            model_id=or_model,
+            api_key=openrouter_key,
+            is_free_tier=True,
+        )
+        app.state.router.register_provider(or_adapter, request_limit=200)
+        provider_meta.append({
+            "provider_id": "openrouter-free",
+            "kind": "openai_compatible",
+            "model_id": or_model,
+            "is_free_tier": True,
+            "authenticated": or_adapter.authenticated,
+        })
+
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if gemini_key:
+        gem_model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip()
+        gem_adapter = GeminiAdapter(
+            provider_id="gemini-free",
+            model_id=gem_model,
+            api_key=gemini_key,
+            is_free_tier=True,
+        )
+        app.state.router.register_provider(gem_adapter, request_limit=200)
+        provider_meta.append({
+            "provider_id": "gemini-free",
+            "kind": "gemini",
+            "model_id": gem_model,
+            "is_free_tier": True,
+            "authenticated": gem_adapter.authenticated,
+        })
 
     async def _broadcast_update(
         task_id: str,
@@ -307,7 +346,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 )
                 evidence = f"[{llm_resp.provider_id}/{llm_resp.model_id}] {llm_resp.text}"
             except NoAvailableProviderError as exc:
-                evidence = f"No configured AI provider succeeded: {exc}"
+                evidence = str(exc)
         elif any(k in lower for k in ("window", "screen", "active")) and win_context:
             evidence = win_context
         else:
@@ -421,9 +460,25 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             "is_free_tier": body.is_free_tier,
             "authenticated": adapter.authenticated,
         }
+        app.state.provider_meta = [m for m in app.state.provider_meta if m["provider_id"] != body.provider_id]
         app.state.provider_meta.append(meta)
         audit.record("provider_registered", meta)
         return meta
+
+    @app.delete("/api/providers/{provider_id}")
+    async def delete_provider(
+        provider_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        _require_bearer(authorization)
+        app.state.router._adapters = [a for a in app.state.router._adapters if a.provider_id != provider_id]
+        app.state.router._quotas.pop(provider_id, None)
+        before = len(app.state.provider_meta)
+        app.state.provider_meta = [m for m in app.state.provider_meta if m["provider_id"] != provider_id]
+        deleted = len(app.state.provider_meta) < before
+        if deleted:
+            audit.record("provider_removed", {"provider_id": provider_id})
+        return {"deleted": deleted}
 
     @app.post("/api/agent/run")
     async def run_agent(

@@ -672,11 +672,24 @@ export function App() {
                 <div className="space-y-1 text-xs">
                   {providers.length ? (
                     providers.map((p) => (
-                      <div key={p.provider_id} className="flex justify-between rounded bg-slate-950 px-3 py-2">
+                      <div key={p.provider_id} className="flex justify-between items-center rounded bg-slate-950 px-3 py-2">
                         <span>{p.provider_id} · {p.model_id} ({p.kind})</span>
-                        <span className={p.exhausted ? 'text-red-400' : 'text-emerald-400'}>
-                          {p.requests_used}/{p.request_limit} reqs
-                        </span>
+                        <div className="flex items-center gap-3">
+                          <span className={p.exhausted ? 'text-red-400' : 'text-emerald-400'}>
+                            {p.requests_used}/{p.request_limit} reqs
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!activeToken) return;
+                              await new DashboardApiClient(activeToken).deleteProvider(p.provider_id);
+                              await refresh(activeToken);
+                            }}
+                            className="text-red-400 hover:underline"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
                     ))
                   ) : (
