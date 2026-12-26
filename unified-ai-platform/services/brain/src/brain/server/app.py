@@ -49,7 +49,7 @@ from ..protocol.models import (
 )
 from ..protocol.state_machine import TaskState, TaskStateMachine
 from ..protocol.validator import ProtocolValidator
-from ..skills.dispatcher import MultiTaskDispatcher
+from ..skills.dispatcher import ALLOWED_APPS, KNOWN_WEBSITES, MultiTaskDispatcher
 from ..skills.recipes import AppRecipeStore
 from ..skills.session_context import VoiceSessionContext, classify_voice_control
 from ..skills.store import TaskSkillsStore
@@ -992,6 +992,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             sm.transition(TaskState.OBSERVING)
             sm.transition(TaskState.VERIFYING)
             summary = steps[-1].observation if steps else "No steps executed."
+            if mode_val == "dry_run" and any(s.status == "completed" and s.action_type in ("CLICK_COORDINATE", "CLICK_ELEMENT", "TYPE_TEXT", "TYPE_INTO_ELEMENT", "PRESS_KEY", "SCROLL") for s in steps):
+                summary += " (Simulated in DRY RUN mode — switch to LIVE in the header for real clicks/typing.)"
             sm.transition(TaskState.COMPLETED, verification_evidence=summary)
             # Record structured app recipe for genuine experience-based learning
             act_steps = [f"{s.action_type}:{s.parameters.get('element_name') or s.parameters.get('key') or ''}".rstrip(":") for s in steps if s.status == "completed"]
@@ -1257,6 +1259,14 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     ) -> dict[str, bool]:
         _require_bearer(authorization)
         return {"deleted": app.state.skills_store.delete_todo(todo_id)}
+
+    @app.get("/api/skills/supported")
+    async def list_supported_skills(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_bearer(authorization)
+        return {
+            "websites": sorted(KNOWN_WEBSITES.keys()),
+            "apps": sorted(ALLOWED_APPS.keys()),
+        }
 
     @app.get("/api/voice/context")
     async def get_voice_context(authorization: str | None = Header(default=None)) -> dict[str, Any]:

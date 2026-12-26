@@ -116,6 +116,11 @@ export interface AppRecipe {
   updated_at: string;
 }
 
+export interface SupportedSkills {
+  websites: string[];
+  apps: string[];
+}
+
 export interface AgentStepRecord {
   step_index: number;
   thought: string;

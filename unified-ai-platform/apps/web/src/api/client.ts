@@ -7,6 +7,7 @@ import type {
   MemoryEntry,
   ProviderInfo,
   ScreenPreview,
+  SupportedSkills,
   TaskSubmitResponse,
   TimerRecord,
   TodoRecord,
@@ -185,5 +186,9 @@ export class DashboardApiClient {
 
   deleteRecipe(recipeId: string): Promise<{ deleted: boolean }> {
     return this.request(`/api/skills/recipes/${encodeURIComponent(recipeId)}`, { method: 'DELETE' });
+  }
+
+  listSupportedSkills(): Promise<SupportedSkills> {
+    return this.request('/api/skills/supported');
   }
 }

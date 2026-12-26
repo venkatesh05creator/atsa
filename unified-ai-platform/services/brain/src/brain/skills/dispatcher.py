@@ -52,6 +52,12 @@ ALLOWED_APPS: dict[str, list[str]] = {
 }
 
 
+BLOCKED_SHELL_APPS: frozenset[str] = frozenset({
+    "powershell", "pwsh", "cmd", "cmd.exe", "command prompt", "bash", "sh", "wsl",
+    "regedit", "diskpart", "format", "shutdown",
+})
+
+
 @dataclass(frozen=True)
 class ActionReceipt:
     kind: str  # "timer" | "alarm" | "todo" | "open_url" | "open_app" | "message_approval" | "rejected"
@@ -100,10 +106,13 @@ def _parse_time_hhmm(text: str) -> str | None:
 
 
 def _split_chained_commands(prompt: str) -> list[str]:
-    """Split natural multi-command sentences into individual clauses."""
+    """Split natural multi-command sentences without detaching 'In <app>, ...' prefixes."""
+    stripped = re.sub(r"^(?:ok|okay|hey|asta)[,\s]+", "", prompt.strip(), flags=re.IGNORECASE).strip()
+    # Keep "In WhatsApp, open Chandu" together by removing the comma after "In <app>"
+    stripped = re.sub(r"\b(in\s+[a-zA-Z0-9\s]{1,25}),\s+", r"\1 ", stripped, flags=re.IGNORECASE)
     parts = re.split(
         r"\s*(?:;|\n|,?\s+\band\s+then\b|,?\s+\bthen\b|,?\s+\band\b|,)\s*",
-        prompt.strip(),
+        stripped,
         flags=re.IGNORECASE,
     )
     return [p.strip() for p in parts if p.strip()]
@@ -301,10 +310,15 @@ class MultiTaskDispatcher:
                 self._launch_app(argv)
                 return ActionReceipt("open_app", "completed", f"Launched {target}.")
 
-            return ActionReceipt(
-                "rejected",
-                "rejected",
-                f"'{target}' isn't in the safe app allowlist or a recognized website URL.",
-            )
+            if t_low in BLOCKED_SHELL_APPS:
+                return ActionReceipt(
+                    "rejected",
+                    "rejected",
+                    f"Blocked '{target}': arbitrary shell/admin tools are not allowed.",
+                )
+
+            # Not a known app/URL or blocked shell — let the active-app Agent handle it
+            # (e.g. "open Chandu" inside WhatsApp, "open inbox", "open first video").
+            return None
 
         return None

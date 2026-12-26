@@ -10,6 +10,7 @@ import type {
   MemoryEntry,
   ProviderInfo,
   ScreenPreview,
+  SupportedSkills,
   TimerRecord,
   TodoRecord,
 } from './types/api';
@@ -75,6 +76,7 @@ export function App() {
   const [alarms, setAlarms] = useState<AlarmRecord[]>([]);
   const [todos, setTodos] = useState<TodoRecord[]>([]);
   const [recipes, setRecipes] = useState<AppRecipe[]>([]);
+  const [supported, setSupported] = useState<SupportedSkills | null>(null);
   const [windowsList, setWindowsList] = useState<DesktopWindow[]>([]);
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [voiceAutoSend, setVoiceAutoSend] = useState(false);
@@ -278,7 +280,7 @@ export function App() {
   const refresh = useCallback(async (token: string) => {
     try {
       const client = new DashboardApiClient(token);
-      const [st, mem, prov, tmrs, alms, tds, wins, rcps] = await Promise.all([
+      const [st, mem, prov, tmrs, alms, tds, wins, rcps, sup] = await Promise.all([
         client.fetchState(),
         client.listMemory(),
         client.listProviders(),
@@ -287,6 +289,7 @@ export function App() {
         client.listTodos(),
         client.listWindows(),
         client.listRecipes(),
+        client.listSupportedSkills(),
       ]);
       setState(st);
       if (typeof st.screen_capture_authorized === 'boolean') {
@@ -303,6 +306,7 @@ export function App() {
       setTodos(tds.todos);
       setWindowsList(wins.windows);
       setRecipes(rcps.recipes);
+      setSupported(sup);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to connect to backend');
@@ -1191,6 +1195,27 @@ export function App() {
                       No learned recipes yet. Successful multi-step agent runs are recorded here so ASTA reuses what works.
                     </p>
                   )}
+                </section>
+
+                <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-3 lg:col-span-3">
+                  <h2 className="text-sm font-semibold">Supported Apps &amp; Websites (Direct Launch)</h2>
+                  {supported ? (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                      <div className="rounded bg-slate-950 border border-slate-800 p-3 space-y-1.5">
+                        <h3 className="font-semibold text-emerald-300">Apps ({supported.apps.length})</h3>
+                        <p className="text-slate-300 leading-relaxed">{supported.apps.join(', ')}</p>
+                      </div>
+                      <div className="rounded bg-slate-950 border border-slate-800 p-3 space-y-1.5">
+                        <h3 className="font-semibold text-indigo-300">Websites ({supported.websites.length})</h3>
+                        <p className="text-slate-300 leading-relaxed">{supported.websites.join(', ')} (+ any https:// URL or domain)</p>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-400">Loading supported apps &amp; websites...</p>
+                  )}
+                  <p className="text-[11px] text-slate-500">
+                    Anything else (like &quot;In WhatsApp, open Chandu&quot;) is handled as an in-app action instead of rejected. Unsafe schemes (file://, javascript:) and admin shells stay blocked.
+                  </p>
                 </section>
               </div>
             )}

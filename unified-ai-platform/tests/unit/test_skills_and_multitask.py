@@ -69,9 +69,26 @@ def test_dispatcher_blocks_unsafe_urls_and_unapproved_apps() -> None:
 
     handled, receipts, _ = disp.try_dispatch("open file:///C:/secret.txt; open javascript:alert(1); open powershell")
     assert handled is True
+    assert len(receipts) == 3
     assert all(r.status == "rejected" for r in receipts)
     assert opened_urls == []
     assert launched_apps == []
+
+    # In-app targets like "In WhatsApp, open Chandu" must NOT be rejected as unknown Windows apps
+    handled_contact, receipts_contact, _ = disp.try_dispatch("In WhatsApp, open Chandu.")
+    assert handled_contact is False
+    assert receipts_contact == []
+
+
+def test_supported_skills_endpoint() -> None:
+    auth = SessionAuthManager(initial_token="sup-tok")
+    app = create_app(auth_manager=auth)
+    client = TestClient(app)
+    resp = client.get("/api/skills/supported", headers={"Authorization": "Bearer sup-tok"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert "whatsapp" in data["websites"]
+    assert "notepad" in data["apps"]
 
 
 def test_skills_and_windows_endpoints() -> None:
