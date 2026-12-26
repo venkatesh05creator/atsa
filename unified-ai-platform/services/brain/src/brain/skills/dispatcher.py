@@ -17,6 +17,7 @@ from .app_discovery import (
     launch_uwp_app,
 )
 from .store import TaskSkillsStore
+from .window_control import close_windows_by_query
 
 KNOWN_WEBSITES: dict[str, str] = {
     "youtube": "https://www.youtube.com",
@@ -151,6 +152,7 @@ class MultiTaskDispatcher:
         shortcut_launcher: Callable[[Path], object] | None = None,
         uwp_apps: dict[str, str] | None = None,
         uwp_launcher: Callable[[str], object] | None = None,
+        window_closer: Callable[[str], tuple[int, list[str]]] | None = None,
     ) -> None:
         self._store = store
         self._open_url = url_opener or webbrowser.open
@@ -163,6 +165,7 @@ class MultiTaskDispatcher:
             uwp_apps if uwp_apps is not None else (discover_uwp_apps() if installed_apps is None else {})
         )
         self._launch_uwp = uwp_launcher or launch_uwp_app
+        self._close_window = window_closer or close_windows_by_query
 
     def try_dispatch(self, prompt: str) -> tuple[bool, list[ActionReceipt], str]:
         """Attempt to execute one or more safe built-in commands from prompt.
@@ -213,6 +216,21 @@ class MultiTaskDispatcher:
         # Skip trailing confirmation-only clauses like "send that message"
         if re.fullmatch(r"(?:and\s+)?send\s+(?:that|the|it)(?:\s+message)?", low.strip()):
             return None
+
+        # 0.5 Close application (graceful WM_CLOSE with critical-process protection)
+        close_m = re.search(r"^(?:please\s+)?(?:close|quit|exit|terminate)\s+(.+)$", clause.strip(), flags=re.IGNORECASE)
+        if close_m:
+            target = close_m.group(1).strip(" .`'\"")
+            t_low = target.lower()
+            if t_low in BLOCKED_SHELL_APPS:
+                return ActionReceipt("rejected", "rejected", f"Refusing to close protected system tool '{target}'.")
+            if t_low in ("window", "tab", "this", "it"):
+                return None
+            count, titles = self._close_window(target)
+            if count > 0:
+                joined = ", ".join(titles[:3])
+                return ActionReceipt("close_app", "completed", f"Sent close signal to {count} '{target}' window(s): {joined}.")
+            return ActionReceipt("close_app", "completed", f"No open window matched '{target}'.")
 
         # 1. Timers
         if "cancel" in low and "timer" in low:
@@ -354,8 +372,26 @@ class MultiTaskDispatcher:
                     f"Blocked unsafe URL scheme in '{target}'. Only http/https links are allowed.",
                 )
 
-            if t_low in KNOWN_WEBSITES:
-                url = KNOWN_WEBSITES[t_low]
+            # Priority: 1. Installed Desktop App (.lnk) -> 2. Store/UWP App -> 3. Built-in Allowlist -> 4. Website fallback
+            force_web = t_low.endswith((" website", " web", " in browser"))
+            clean_key = re.sub(r"\s+(?:website|web|in browser)$", "", t_low).strip()
+
+            if not force_web:
+                if clean_key in self.installed_apps:
+                    self._launch_shortcut(self.installed_apps[clean_key])
+                    return ActionReceipt("open_app", "completed", f"Launched desktop app '{target}'.")
+
+                if clean_key in self.uwp_apps:
+                    self._launch_uwp(self.uwp_apps[clean_key])
+                    return ActionReceipt("open_app", "completed", f"Launched Store app '{target}'.")
+
+                if clean_key in ALLOWED_APPS:
+                    argv = ALLOWED_APPS[clean_key]
+                    self._launch_app(argv)
+                    return ActionReceipt("open_app", "completed", f"Launched {target}.")
+
+            if clean_key in KNOWN_WEBSITES:
+                url = KNOWN_WEBSITES[clean_key]
                 self._open_url(url)
                 return ActionReceipt("open_url", "completed", f"Opened {target} ({url}).")
 
@@ -366,27 +402,12 @@ class MultiTaskDispatcher:
                     self._open_url(url)
                     return ActionReceipt("open_url", "completed", f"Opened {url}.")
 
-            if t_low in ALLOWED_APPS:
-                argv = ALLOWED_APPS[t_low]
-                self._launch_app(argv)
-                return ActionReceipt("open_app", "completed", f"Launched {target}.")
-
             if t_low in BLOCKED_SHELL_APPS:
                 return ActionReceipt(
                     "rejected",
                     "rejected",
                     f"Blocked '{target}': arbitrary shell/admin tools are not allowed.",
                 )
-
-            # Match discovered Windows Start Menu installed apps
-            if t_low in self.installed_apps:
-                self._launch_shortcut(self.installed_apps[t_low])
-                return ActionReceipt("open_app", "completed", f"Launched installed app '{target}'.")
-
-            # Match discovered Microsoft Store / UWP apps (e.g. WhatsApp Desktop, Photos)
-            if t_low in self.uwp_apps:
-                self._launch_uwp(self.uwp_apps[t_low])
-                return ActionReceipt("open_app", "completed", f"Launched Store app '{target}'.")
 
             # Not a known app/URL or blocked shell — let the active-app Agent handle it
             # (e.g. "open Chandu" inside WhatsApp, "open inbox", "open first video").

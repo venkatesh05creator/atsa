@@ -137,13 +137,22 @@ class AppRecipeStore:
         candidates = [
             r
             for r in self.list_recipes()
-            if r.success_count > r.failure_count
+            # Blacklist recipes that failed >=2 times with zero successes
+            if not (r.success_count == 0 and r.failure_count >= 2)
+            and r.success_count > r.failure_count
             and (
                 (app_low and r.app_name.lower() == app_low)
                 or any(tok in goal_low for tok in r.goal_pattern.lower().split() if len(tok) >= 4)
             )
         ]
-        return candidates[0] if candidates else None
+        if not candidates:
+            return None
+        # Rank by Bayesian-smoothed success rate: (s + 1) / (s + f + 2)
+        candidates.sort(
+            key=lambda r: (r.success_count + 1) / (r.success_count + r.failure_count + 2),
+            reverse=True,
+        )
+        return candidates[0]
 
     def delete_recipe(self, recipe_id: str) -> bool:
         cur = self._conn.execute("DELETE FROM app_recipes WHERE recipe_id = ?", (recipe_id,))

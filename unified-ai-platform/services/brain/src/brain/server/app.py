@@ -67,6 +67,11 @@ from ..protocol.models import (
 )
 from ..protocol.state_machine import TaskState, TaskStateMachine
 from ..protocol.validator import ProtocolValidator
+from ..skills.browser_agent import (
+    PlaywrightDomAgent,
+    format_dom_items,
+    is_playwright_available,
+)
 from ..skills.dispatcher import ALLOWED_APPS, KNOWN_WEBSITES, MultiTaskDispatcher
 from ..skills.recipes import AppRecipeStore
 from ..skills.session_context import VoiceSessionContext, classify_voice_control
@@ -134,6 +139,16 @@ class TodoToggleBody(BaseModel):
     completed: bool
 
 
+class BrowserNavigateBody(BaseModel):
+    url: str
+
+
+class BrowserActionBody(BaseModel):
+    selector: str
+    text: str = ""
+    submit: bool = False
+
+
 def _make_envelope(
     message_type: MessageType,
     session_id: str,
@@ -180,6 +195,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     app.state.skills_store = skills_store
     app.state.recipes_store = recipes_store
     app.state.voice_ctx = voice_ctx
+    app.state.browser_agent = PlaywrightDomAgent(headless=False, channel="msedge")
     app.state.skills_dispatcher = skills_dispatcher
     app.state.router = ModelRouter()
     provider_meta: list[dict[str, Any]] = []
@@ -1660,6 +1676,55 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             "apps": sorted(ALLOWED_APPS.keys()),
             "installed_apps": combined[:100],
         }
+
+    @app.get("/api/browser/status")
+    async def browser_status(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_bearer(authorization)
+        return {"playwright_available": is_playwright_available()}
+
+    @app.post("/api/browser/navigate")
+    async def browser_navigate(
+        body: BrowserNavigateBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        try:
+            url = await asyncio.to_thread(app.state.browser_agent.navigate, body.url)
+            items = await asyncio.to_thread(app.state.browser_agent.extract_dom_items)
+            return {"url": url, "items": [it.__dict__ for it in items], "dom_text": format_dom_items(items)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Browser automation unavailable: {exc}") from exc
+
+    @app.post("/api/browser/click")
+    async def browser_click(
+        body: BrowserActionBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        try:
+            res = await asyncio.to_thread(app.state.browser_agent.click_selector, body.selector)
+            return {"status": "completed", "detail": res}
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    @app.post("/api/browser/type")
+    async def browser_type(
+        body: BrowserActionBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        try:
+            res = await asyncio.to_thread(
+                app.state.browser_agent.type_selector,
+                body.selector,
+                body.text,
+                submit=body.submit,
+            )
+            return {"status": "completed", "detail": res}
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.get("/api/voice/context")
     async def get_voice_context(

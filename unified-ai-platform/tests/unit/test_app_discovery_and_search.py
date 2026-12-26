@@ -57,6 +57,10 @@ def test_dispatcher_opens_instagram_backticks_search_and_discovered_app(tmp_path
 
     h5, _, _ = disp.try_dispatch("open spotify")
     assert h5 is True
+    assert launched_shortcuts == [fake_shortcut]
+
+    h6, _, _ = disp.try_dispatch("open spotify website")
+    assert h6 is True
     assert opened_urls[-1] == "https://open.spotify.com"
 
 
