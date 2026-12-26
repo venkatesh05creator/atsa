@@ -89,7 +89,7 @@ export function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [provKind, setProvKind] = useState<'gemini' | 'openai_compatible'>('gemini');
   const [provId, setProvId] = useState('gemini-free');
-  const [provModel, setProvModel] = useState('gemini-2.0-flash');
+  const [provModel, setProvModel] = useState('gemini-2.5-flash');
   const [provBaseUrl, setProvBaseUrl] = useState('https://openrouter.ai/api/v1');
   const [provKey, setProvKey] = useState('');
   const [screenAuthorized, setScreenAuthorized] = useState(false);
@@ -1430,7 +1430,7 @@ export function App() {
                       const next = e.target.value as 'gemini' | 'openai_compatible';
                       setProvKind(next);
                       setProvId(next === 'gemini' ? 'gemini-free' : 'openrouter-free');
-                      setProvModel(next === 'gemini' ? 'gemini-2.0-flash' : 'openrouter/free');
+                      setProvModel(next === 'gemini' ? 'gemini-2.5-flash' : 'openrouter/free');
                     }}
                     className="rounded border border-slate-700 bg-slate-950 px-3 py-2"
                   >

@@ -239,7 +239,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         _auto_reg_openai(
             "groq-fast",
             "https://api.groq.com/openai/v1",
-            os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
+            os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b").strip(),
             groq_key,
             supports_vision=False,
             limit=300,
@@ -247,7 +247,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if gemini_key:
-        gem_model = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip()
+        gem_model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
         gem_adapter = GeminiAdapter(
             provider_id="gemini-free",
             model_id=gem_model,
