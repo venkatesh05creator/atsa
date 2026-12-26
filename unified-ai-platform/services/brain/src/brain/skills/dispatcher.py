@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import quote_plus, urlparse
 
-from .app_discovery import discover_installed_apps, launch_discovered_app
+from .app_discovery import (
+    discover_installed_apps,
+    discover_uwp_apps,
+    launch_discovered_app,
+    launch_uwp_app,
+)
 from .store import TaskSkillsStore
 
 KNOWN_WEBSITES: dict[str, str] = {
@@ -144,6 +149,8 @@ class MultiTaskDispatcher:
         app_launcher: Callable[[list[str]], object] | None = None,
         installed_apps: dict[str, Path] | None = None,
         shortcut_launcher: Callable[[Path], object] | None = None,
+        uwp_apps: dict[str, str] | None = None,
+        uwp_launcher: Callable[[str], object] | None = None,
     ) -> None:
         self._store = store
         self._open_url = url_opener or webbrowser.open
@@ -152,6 +159,10 @@ class MultiTaskDispatcher:
             installed_apps if installed_apps is not None else discover_installed_apps()
         )
         self._launch_shortcut = shortcut_launcher or launch_discovered_app
+        self.uwp_apps: dict[str, str] = (
+            uwp_apps if uwp_apps is not None else (discover_uwp_apps() if installed_apps is None else {})
+        )
+        self._launch_uwp = uwp_launcher or launch_uwp_app
 
     def try_dispatch(self, prompt: str) -> tuple[bool, list[ActionReceipt], str]:
         """Attempt to execute one or more safe built-in commands from prompt.
@@ -371,6 +382,11 @@ class MultiTaskDispatcher:
             if t_low in self.installed_apps:
                 self._launch_shortcut(self.installed_apps[t_low])
                 return ActionReceipt("open_app", "completed", f"Launched installed app '{target}'.")
+
+            # Match discovered Microsoft Store / UWP apps (e.g. WhatsApp Desktop, Photos)
+            if t_low in self.uwp_apps:
+                self._launch_uwp(self.uwp_apps[t_low])
+                return ActionReceipt("open_app", "completed", f"Launched Store app '{target}'.")
 
             # Not a known app/URL or blocked shell — let the active-app Agent handle it
             # (e.g. "open Chandu" inside WhatsApp, "open inbox", "open first video").

@@ -35,7 +35,7 @@ class OpenAICompatibleAdapter:
         model_id: str,
         api_key: str = "",
         is_free_tier: bool = True,
-        timeout_seconds: float = 12.0,
+        timeout_seconds: float = 8.0,
         client: httpx.Client | None = None,
     ) -> None:
         self.provider_id = provider_id
@@ -65,6 +65,11 @@ class OpenAICompatibleAdapter:
         messages: list[dict[str, Any]] = []
         if request.context_summary:
             messages.append({"role": "system", "content": f"Context: {request.context_summary}"})
+        for turn in request.history[-10:]:
+            role = turn.get("role", "")
+            content = turn.get("content", "")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
         if request.image_base64:
             messages.append({
                 "role": "user",
@@ -119,7 +124,7 @@ class GeminiAdapter:
         model_id: str = "gemini-2.0-flash",
         api_key: str,
         is_free_tier: bool = True,
-        timeout_seconds: float = 12.0,
+        timeout_seconds: float = 8.0,
         client: httpx.Client | None = None,
     ) -> None:
         self.provider_id = provider_id
@@ -141,11 +146,13 @@ class GeminiAdapter:
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model.model_id}:generateContent?key={self._api_key}"
         )
-        prompt_text = (
-            f"{request.context_summary}\n\n{request.prompt}".strip()
-            if request.context_summary
-            else request.prompt
+        history_lines = "\n".join(
+            f"{t.get('role', 'user').upper()}: {t.get('content', '')}"
+            for t in request.history[-10:]
+            if t.get("content")
         )
+        prefix = "\n\n".join(p for p in (request.context_summary, history_lines) if p)
+        prompt_text = f"{prefix}\n\n{request.prompt}".strip() if prefix else request.prompt
         parts: list[dict] = [{"text": prompt_text}]
         if request.image_base64:
             parts.append({

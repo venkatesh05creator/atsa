@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Protocol
 
@@ -47,6 +47,7 @@ class ProviderRequest:
     context_summary: str = ""
     image_base64: str = ""
     image_mime_type: str = "image/jpeg"
+    history: tuple[dict[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,11 @@ class QuotaState:
     requests_used: int = 0
     request_limit: int = 100
     exhausted: bool = False
+    tokens_used: int = 0
+    last_latency_ms: int = 0
+    cooldown_until: float = 0.0
+    auth_failed: bool = False
+    last_error: str = ""
 
 
 class ProviderAdapter(Protocol):

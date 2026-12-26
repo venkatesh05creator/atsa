@@ -55,6 +55,10 @@ export interface ProviderInfo {
   requests_used: number;
   request_limit: number;
   exhausted: boolean;
+  tokens_used?: number;
+  last_latency_ms?: number;
+  status?: 'healthy' | 'cooldown' | 'auth_failed' | 'exhausted';
+  last_error?: string;
 }
 
 export interface ActionReceipt {

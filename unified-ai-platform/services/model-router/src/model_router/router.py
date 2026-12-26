@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+import time
 
 from .contracts import (
     ModelCapability,
@@ -37,7 +37,7 @@ class ModelRouter:
         self._adapters.append(adapter)
         self._quotas[adapter.provider_id] = QuotaState(request_limit=request_limit)
 
-    def get_quota_state(self, provider_id: str) -> Optional[QuotaState]:
+    def get_quota_state(self, provider_id: str) -> QuotaState | None:
         return self._quotas.get(provider_id)
 
     def _select_model(
@@ -46,7 +46,7 @@ class ModelRouter:
         capability: ModelCapability,
         *,
         free_only: bool = False,
-    ) -> Optional[ModelDescriptor]:
+    ) -> ModelDescriptor | None:
         candidates = [
             m
             for m in adapter.models
@@ -77,8 +77,18 @@ class ModelRouter:
 
         for idx, (adapter, model) in enumerate(attempts):
             quota = self._quotas[adapter.provider_id]
+            now = time.monotonic()
             if not adapter.authenticated:
                 errors.append(f"{adapter.provider_id}: unauthenticated")
+                continue
+            if quota.auth_failed:
+                errors.append(f"{adapter.provider_id}: auth_failed (skipped)")
+                used_fallback = True
+                continue
+            if quota.cooldown_until > now:
+                remaining = int(quota.cooldown_until - now) + 1
+                errors.append(f"{adapter.provider_id}: cooldown ({remaining}s remaining)")
+                used_fallback = True
                 continue
             if quota.exhausted or quota.requests_used >= quota.request_limit:
                 quota.exhausted = True
@@ -94,12 +104,17 @@ class ModelRouter:
                     context_summary=summary,
                     image_base64=request.image_base64,
                     image_mime_type=request.image_mime_type,
+                    history=request.history,
                 )
                 used_fallback = True
 
+            t0 = time.monotonic()
             try:
                 resp = adapter.generate(active_request, model)
+                quota.last_latency_ms = max(1, int((time.monotonic() - t0) * 1000))
                 quota.requests_used += 1
+                quota.tokens_used += resp.prompt_tokens + resp.completion_tokens
+                quota.last_error = ""
                 return ProviderResponse(
                     provider_id=resp.provider_id,
                     model_id=resp.model_id,
@@ -110,7 +125,13 @@ class ModelRouter:
                     summarized_context=active_request.context_summary,
                 )
             except ProviderCallError as exc:
-                if exc.kind in (ProviderErrorKind.QUOTA_EXCEEDED, ProviderErrorKind.RATE_LIMITED):
+                quota.last_latency_ms = max(1, int((time.monotonic() - t0) * 1000))
+                quota.last_error = f"{exc.kind.value}: {exc.message[:120]}"
+                if exc.kind == ProviderErrorKind.AUTH_FAILED:
+                    quota.auth_failed = True
+                elif exc.kind == ProviderErrorKind.RATE_LIMITED:
+                    quota.cooldown_until = time.monotonic() + 60.0
+                elif exc.kind == ProviderErrorKind.QUOTA_EXCEEDED:
                     quota.exhausted = True
                 errors.append(f"{adapter.provider_id}: {exc.kind.value} ({exc.message})")
                 used_fallback = True

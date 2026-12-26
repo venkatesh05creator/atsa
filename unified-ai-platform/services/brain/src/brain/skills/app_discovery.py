@@ -90,3 +90,61 @@ def launch_discovered_app(path: Path) -> None:
     if startfile is None:
         raise OSError("os.startfile is only available on Windows.")
     startfile(str(path))
+
+
+_UWP_CACHE: dict[str, str] | None = None
+
+
+def discover_uwp_apps(*, max_apps: int = 200) -> dict[str, str]:
+    """Read-only discovery of Microsoft Store / UWP apps via fixed Get-StartApps command."""
+    global _UWP_CACHE
+    if _UWP_CACHE is not None:
+        return _UWP_CACHE
+    if os.name != "nt":
+        _UWP_CACHE = {}
+        return _UWP_CACHE
+    import json
+    import subprocess
+
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            _UWP_CACHE = {}
+            return _UWP_CACHE
+        data = json.loads(res.stdout)
+        items = data if isinstance(data, list) else [data]
+    except Exception:  # noqa: BLE001
+        _UWP_CACHE = {}
+        return _UWP_CACHE
+
+    apps: dict[str, str] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name", "")).strip().lower()
+        app_id = str(item.get("AppID", "")).strip()
+        if not name or not app_id or name in BLOCKED_APP_NAMES:
+            continue
+        if any(bad in name for bad in SKIP_KEYWORDS):
+            continue
+        apps[name] = app_id
+        if len(apps) >= max_apps:
+            break
+    _UWP_CACHE = apps
+    return apps
+
+
+def launch_uwp_app(app_id: str) -> None:
+    """Safely launch a discovered UWP/Store app via explorer.exe shell:AppsFolder."""
+    import subprocess
+
+    clean = app_id.strip()
+    if not clean or any(ch in clean for ch in (";", "&", "|", "`", "\n", "\r")):
+        raise ValueError(f"Refusing to launch invalid AppID: {app_id!r}")
+    subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{clean}"], close_fds=True)

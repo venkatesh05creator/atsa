@@ -590,10 +590,10 @@ export function App() {
           <div className="flex items-center gap-2">
             <span
               className={`px-2 py-1 rounded text-[11px] font-medium ${connStatus === 'connected'
-                  ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700'
-                  : connStatus === 'connecting'
-                    ? 'bg-amber-900/60 text-amber-300 border border-amber-700'
-                    : 'bg-slate-800 text-slate-400 border border-slate-700'
+                ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700'
+                : connStatus === 'connecting'
+                  ? 'bg-amber-900/60 text-amber-300 border border-amber-700'
+                  : 'bg-slate-800 text-slate-400 border border-slate-700'
                 }`}
             >
               WS: {connStatus}
@@ -610,8 +610,8 @@ export function App() {
                 }
               }}
               className={`px-2.5 py-1.5 rounded text-xs font-semibold border ${state?.execution_mode === 'live'
-                  ? 'bg-amber-600 border-amber-400 text-white'
-                  : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                ? 'bg-amber-600 border-amber-400 text-white'
+                : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
                 }`}
             >
               {state?.execution_mode === 'live' ? 'MODE: LIVE' : 'MODE: DRY RUN'}
@@ -674,9 +674,8 @@ export function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
-                  className={`px-3 py-2 rounded text-left text-xs font-medium whitespace-nowrap flex items-center justify-between ${
-                    active ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-900'
-                  }`}
+                  className={`px-3 py-2 rounded text-left text-xs font-medium whitespace-nowrap flex items-center justify-between ${active ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-900'
+                    }`}
                 >
                   <span>{item.label}</span>
                   {item.id === 'approvals' && pendingCount > 0 && (
@@ -703,9 +702,8 @@ export function App() {
                     key={st}
                     type="button"
                     onClick={() => setTab(st)}
-                    className={`px-3 py-1 rounded text-xs font-medium capitalize ${
-                      tab === st ? 'bg-slate-700 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'
-                    }`}
+                    className={`px-3 py-1 rounded text-xs font-medium capitalize ${tab === st ? 'bg-slate-700 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                      }`}
                   >
                     {st}
                   </button>
@@ -759,8 +757,8 @@ export function App() {
                       type="button"
                       onClick={() => void handleToggleScreen()}
                       className={`px-3 py-1.5 rounded text-xs font-medium ${screenAuthorized
-                          ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                          : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                        : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                         }`}
                     >
                       {screenAuthorized ? 'Stop Sharing' : 'Share Screen: ON'}
@@ -820,9 +818,8 @@ export function App() {
                               window.speechSynthesis.speak(u);
                             }
                           }}
-                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${
-                            ttsEnabled ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'
-                          }`}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${ttsEnabled ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'
+                            }`}
                           title="Speak ASTA replies aloud"
                         >
                           {ttsEnabled ? 'Voice Reply: ON' : 'Voice Reply: OFF'}
@@ -830,9 +827,8 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setVoiceAutoSend((v) => !v)}
-                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${
-                            voiceAutoSend ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-300'
-                          }`}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${voiceAutoSend ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-300'
+                            }`}
                           title="Automatically send voice commands when you finish speaking"
                         >
                           {voiceAutoSend ? 'Auto-Send: ON' : 'Auto-Send: OFF'}
@@ -850,9 +846,8 @@ export function App() {
                               stopVoice();
                             }
                           }}
-                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${
-                            continuousLoop ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
-                          }`}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${continuousLoop ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+                            }`}
                           title="Keep listening continuously for multi-turn voice commands"
                         >
                           {continuousLoop ? 'Hands-Free: ON' : 'Hands-Free: OFF'}
@@ -880,10 +875,10 @@ export function App() {
                           <div
                             key={entry.id}
                             className={`rounded px-3 py-2 ${entry.role === 'user'
-                                ? 'bg-indigo-950/70 border border-indigo-800/60 text-indigo-100'
-                                : entry.role === 'system'
-                                  ? 'bg-red-950/60 border border-red-800/60 text-red-200'
-                                  : 'bg-slate-900 border border-slate-800 text-slate-100'
+                              ? 'bg-indigo-950/70 border border-indigo-800/60 text-indigo-100'
+                              : entry.role === 'system'
+                                ? 'bg-red-950/60 border border-red-800/60 text-red-200'
+                                : 'bg-slate-900 border border-slate-800 text-slate-100'
                               }`}
                           >
                             <div className="flex flex-wrap justify-between items-center gap-1 text-[10px] text-slate-400 mb-1">
@@ -909,8 +904,8 @@ export function App() {
                                   <span
                                     key={ri}
                                     className={`rounded px-1.5 py-0.5 text-[10px] border ${r.status === 'rejected'
-                                        ? 'bg-red-950/60 border-red-800 text-red-300'
-                                        : 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
+                                      ? 'bg-red-950/60 border-red-800 text-red-300'
+                                      : 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
                                       }`}
                                   >
                                     {r.kind}: {r.status}
@@ -920,22 +915,22 @@ export function App() {
                             )}
                             {entry.steps &&
                               entry.steps.filter((s) => !(s.action_type === 'DONE' || s.action_type === 'ASK_USER')).length > 0 && (
-                              <ol className="mt-2 space-y-1 border-t border-slate-800 pt-2 text-[11px]">
-                                {entry.steps
-                                  .filter((s) => !(s.action_type === 'DONE' || s.action_type === 'ASK_USER'))
-                                  .map((s) => (
-                                  <li key={s.step_index} className="rounded bg-slate-950 px-2 py-1 border border-slate-800/80">
-                                    <div className="flex justify-between">
-                                      <span className="font-mono text-amber-300">
-                                        #{s.step_index} {s.action_type}
-                                      </span>
-                                      <span className="text-slate-400">{s.status}</span>
-                                    </div>
-                                    {s.observation && <p className="text-slate-300 mt-0.5">{s.observation}</p>}
-                                  </li>
-                                ))}
-                              </ol>
-                            )}
+                                <ol className="mt-2 space-y-1 border-t border-slate-800 pt-2 text-[11px]">
+                                  {entry.steps
+                                    .filter((s) => !(s.action_type === 'DONE' || s.action_type === 'ASK_USER'))
+                                    .map((s) => (
+                                      <li key={s.step_index} className="rounded bg-slate-950 px-2 py-1 border border-slate-800/80">
+                                        <div className="flex justify-between">
+                                          <span className="font-mono text-amber-300">
+                                            #{s.step_index} {s.action_type}
+                                          </span>
+                                          <span className="text-slate-400">{s.status}</span>
+                                        </div>
+                                        {s.observation && <p className="text-slate-300 mt-0.5">{s.observation}</p>}
+                                      </li>
+                                    ))}
+                                </ol>
+                              )}
                           </div>
                         ))
                       )}
@@ -967,8 +962,8 @@ export function App() {
                         type="submit"
                         disabled={isSending}
                         className={`px-4 py-1.5 rounded text-xs font-medium disabled:opacity-50 ${composerMode === 'agent'
-                            ? 'bg-amber-600 hover:bg-amber-500 text-white'
-                            : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                          ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                          : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                           }`}
                       >
                         {isSending ? 'Working...' : composerMode === 'agent' ? 'Run' : 'Send'}
@@ -1474,14 +1469,36 @@ export function App() {
                   </button>
                 </form>
 
-                <div className="space-y-1 text-xs">
+                <div className="space-y-1.5 text-xs">
                   {providers.length ? (
                     providers.map((p) => (
-                      <div key={p.provider_id} className="flex justify-between items-center rounded bg-slate-950 px-3 py-2">
-                        <span>{p.provider_id} · {p.model_id} ({p.kind})</span>
+                      <div key={p.provider_id} className="flex flex-wrap justify-between items-center gap-2 rounded bg-slate-950 border border-slate-800 px-3 py-2">
+                        <div className="min-w-0">
+                          <span className="font-medium">{p.provider_id}</span>{' '}
+                          <span className="text-slate-400">· {p.model_id}</span>
+                          {p.last_error && (
+                            <p className="text-[10px] text-amber-300 truncate max-w-md">{p.last_error}</p>
+                          )}
+                        </div>
                         <div className="flex items-center gap-3">
-                          <span className={p.exhausted ? 'text-red-400' : 'text-emerald-400'}>
-                            {p.requests_used}/{p.request_limit} reqs
+                          {typeof p.last_latency_ms === 'number' && p.last_latency_ms > 0 && (
+                            <span className="text-[10px] font-mono text-slate-400">{p.last_latency_ms}ms</span>
+                          )}
+                          {typeof p.tokens_used === 'number' && p.tokens_used > 0 && (
+                            <span className="text-[10px] font-mono text-slate-400">{p.tokens_used} tok</span>
+                          )}
+                          <span
+                            className={
+                              p.status === 'auth_failed' || p.exhausted
+                                ? 'text-red-400'
+                                : p.status === 'cooldown'
+                                  ? 'text-amber-300'
+                                  : 'text-emerald-400'
+                            }
+                          >
+                            {p.status && p.status !== 'healthy'
+                              ? p.status
+                              : `${p.requests_used}/${p.request_limit} reqs`}
                           </span>
                           <button
                             type="button"

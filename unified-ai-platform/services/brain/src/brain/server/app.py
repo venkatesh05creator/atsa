@@ -182,6 +182,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     pending_actions: dict[str, Any] = {}
     devices: dict[str, dict[str, Any]] = {}
     ws_clients: set[WebSocket] = set()
+    chat_history: list[dict[str, str]] = []
 
     app.state.provider_meta = provider_meta
     app.state.screen_capture_authorized = False
@@ -193,26 +194,46 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     app.state.pending_actions = pending_actions
     app.state.devices = devices
     app.state.ws_clients = ws_clients
+    app.state.chat_history = chat_history
 
-    # Auto-register providers from environment variables (e.g. loaded from gitignored .env)
-    openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    if openrouter_key:
-        or_model = os.environ.get("OPENROUTER_MODEL", "openrouter/free").strip()
-        or_adapter = OpenAICompatibleAdapter(
-            provider_id="openrouter-free",
-            base_url="https://openrouter.ai/api/v1",
-            model_id=or_model,
-            api_key=openrouter_key,
-            is_free_tier=True,
+    # Auto-register providers in speed-first priority order:
+    # 1. Groq (sub-second LPU) -> 2. Gemini -> 3. OpenRouter -> 4. Grok (xAI) -> 5. Ollama (local)
+    def _auto_reg_openai(
+        pid: str,
+        base_url: str,
+        model_id: str,
+        api_key: str,
+        *,
+        is_free: bool = True,
+        limit: int = 200,
+    ) -> None:
+        adp = OpenAICompatibleAdapter(
+            provider_id=pid,
+            base_url=base_url,
+            model_id=model_id,
+            api_key=api_key,
+            is_free_tier=is_free,
         )
-        app.state.router.register_provider(or_adapter, request_limit=200)
-        provider_meta.append({
-            "provider_id": "openrouter-free",
-            "kind": "openai_compatible",
-            "model_id": or_model,
-            "is_free_tier": True,
-            "authenticated": or_adapter.authenticated,
-        })
+        app.state.router.register_provider(adp, request_limit=limit)
+        provider_meta.append(
+            {
+                "provider_id": pid,
+                "kind": "openai_compatible",
+                "model_id": model_id,
+                "is_free_tier": is_free,
+                "authenticated": adp.authenticated,
+            }
+        )
+
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if groq_key:
+        _auto_reg_openai(
+            "groq-fast",
+            "https://api.groq.com/openai/v1",
+            os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
+            groq_key,
+            limit=300,
+        )
 
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if gemini_key:
@@ -224,13 +245,47 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             is_free_tier=True,
         )
         app.state.router.register_provider(gem_adapter, request_limit=200)
-        provider_meta.append({
-            "provider_id": "gemini-free",
-            "kind": "gemini",
-            "model_id": gem_model,
-            "is_free_tier": True,
-            "authenticated": gem_adapter.authenticated,
-        })
+        provider_meta.append(
+            {
+                "provider_id": "gemini-free",
+                "kind": "gemini",
+                "model_id": gem_model,
+                "is_free_tier": True,
+                "authenticated": gem_adapter.authenticated,
+            }
+        )
+
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        _auto_reg_openai(
+            "openrouter-free",
+            "https://openrouter.ai/api/v1",
+            os.environ.get("OPENROUTER_MODEL", "openrouter/free").strip(),
+            openrouter_key,
+            limit=200,
+        )
+
+    grok_key = os.environ.get("GROK_API_KEY", "").strip()
+    if grok_key:
+        _auto_reg_openai(
+            "grok-xai",
+            "https://api.x.ai/v1",
+            os.environ.get("GROK_MODEL", "grok-2-latest").strip(),
+            grok_key,
+            is_free=True,
+            limit=200,
+        )
+
+    ollama_host = os.environ.get("OLLAMA_HOST", "").strip()
+    if ollama_host:
+        _auto_reg_openai(
+            "ollama-local",
+            f"{ollama_host.rstrip('/')}/v1",
+            os.environ.get("OLLAMA_MODEL", "llama3.2:3b").strip(),
+            "",
+            is_free=True,
+            limit=10000,
+        )
 
     def _collect_screen_context(
         *,
@@ -290,7 +345,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 from win_client.emergency_stop import EmergencyStopController
 
                 stop = EmergencyStopController()
-                frame = capture_screen(screen_capture_authorized=True, emergency_stop=stop)
+                frame = capture_screen(
+                    screen_capture_authorized=True, emergency_stop=stop
+                )
                 if not frame.is_black:
                     img = frame.image
                     if include_ocr:
@@ -300,16 +357,22 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                             ocr = WindowsWinRtOcrBackend()
                             if ocr.is_available():
                                 regions = ocr.recognize_sync(img)
-                                ctx["ocr_text"] = " | ".join(r.text for r in regions[:40] if r.text.strip())
+                                ctx["ocr_text"] = " | ".join(
+                                    r.text for r in regions[:40] if r.text.strip()
+                                )
                         except Exception as exc:  # noqa: BLE001
                             logger.debug("OCR skipped: %s", exc)
                     if include_screenshot:
                         scaled = img
                         if scaled.width > 640:
-                            scaled = scaled.resize((640, max(1, int(scaled.height * (640 / scaled.width)))))
+                            scaled = scaled.resize(
+                                (640, max(1, int(scaled.height * (640 / scaled.width))))
+                            )
                         buf = io.BytesIO()
                         scaled.save(buf, format="JPEG", quality=55)
-                        ctx["image_base64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+                        ctx["image_base64"] = base64.b64encode(buf.getvalue()).decode(
+                            "ascii"
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Screen capture skipped: %s", exc)
 
@@ -319,9 +382,28 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         """Only run heavy UIA/OCR/screenshot capture when the prompt actually references the screen."""
         low = prompt.lower()
         triggers = (
-            "screen", "window", "page", "tab", "click", "read", "button", "icon",
-            "look", "see", "visible", "shown", "display", "what's on", "what is on",
-            "describe", "check", "find", "where", "desktop", "app", "browser",
+            "screen",
+            "window",
+            "page",
+            "tab",
+            "click",
+            "read",
+            "button",
+            "icon",
+            "look",
+            "see",
+            "visible",
+            "shown",
+            "display",
+            "what's on",
+            "what is on",
+            "describe",
+            "check",
+            "find",
+            "where",
+            "desktop",
+            "app",
+            "browser",
         )
         return any(t in low for t in triggers)
 
@@ -332,6 +414,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         image_base64: str,
     ):
         """Try VISION when an image is attached; remember failures to avoid repeating slow timeouts."""
+        hist = tuple(app.state.chat_history[-10:])
         if image_base64 and not app.state.vision_disabled:
             try:
                 return app.state.router.route(
@@ -340,6 +423,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                         required_capability=ModelCapability.VISION,
                         context_summary=system_context,
                         image_base64=image_base64,
+                        history=hist,
                     )
                 )
             except NoAvailableProviderError:
@@ -349,6 +433,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 prompt=prompt,
                 required_capability=ModelCapability.TEXT_PLANNING,
                 context_summary=system_context,
+                history=hist,
             )
         )
 
@@ -394,20 +479,31 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok", "protocol_version": SUPPORTED_PROTOCOL_VERSION, "mode": "dry_run"}
+        return {
+            "status": "ok",
+            "protocol_version": SUPPORTED_PROTOCOL_VERSION,
+            "mode": "dry_run",
+        }
 
     @app.get("/api/local-session")
     async def local_session(request: Request) -> dict[str, str]:
         """Issue the ephemeral session token automatically for local dev loopback only."""
         if os.environ.get("ASTA_LOCAL_AUTO_AUTH", "").strip() != "1":
-            raise HTTPException(status_code=403, detail="Automatic local session bootstrap is disabled.")
+            raise HTTPException(
+                status_code=403, detail="Automatic local session bootstrap is disabled."
+            )
         client_host = request.client.host if request.client else ""
         if client_host not in ("127.0.0.1", "::1", "localhost"):
-            raise HTTPException(status_code=403, detail="Local session bootstrap is restricted to loopback.")
+            raise HTTPException(
+                status_code=403,
+                detail="Local session bootstrap is restricted to loopback.",
+            )
         return {"token": auth.token}
 
     @app.get("/api/state")
-    async def get_state(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def get_state(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
         return {
             "protocol_version": SUPPORTED_PROTOCOL_VERSION,
@@ -420,7 +516,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     "session_id": sm.session_id,
                     "state": sm.state.value,
                     "updated_at": sm.updated_at.isoformat(),
-                    "summary": app.state.task_summaries.get(sm.task_id) or sm.verification_evidence,
+                    "summary": app.state.task_summaries.get(sm.task_id)
+                    or sm.verification_evidence,
                 }
                 for sm in app.state.tasks.values()
             ],
@@ -457,7 +554,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         # Handle hands-free voice confirm / cancel for an active pending draft
         voice_cmd = classify_voice_control(body.prompt)
-        if voice_cmd in ("confirm", "cancel") and app.state.voice_ctx.pending_approval_id:
+        if (
+            voice_cmd in ("confirm", "cancel")
+            and app.state.voice_ctx.pending_approval_id
+        ):
             aid = app.state.voice_ctx.pending_approval_id
             pending = app.state.pending_actions.pop(aid, None)
             linked = app.state.action_to_task.pop(aid, None)
@@ -482,7 +582,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                                 verification_evidence=f"Confirmed by voice for {recipient}",
                             )
                         else:
-                            lsm.transition(TaskState.CANCELLED, reason="Cancelled by voice")
+                            lsm.transition(
+                                TaskState.CANCELLED, reason="Cancelled by voice"
+                            )
                 evidence = (
                     f"Confirmed! Approved sending '{draft}' to {recipient} (execution mode: {app.state.execution_mode.value})."
                     if approved
@@ -493,7 +595,13 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 sm.transition(TaskState.VERIFYING)
                 sm.transition(TaskState.COMPLETED, verification_evidence=evidence)
                 app.state.task_summaries[task_id] = evidence
-                await _broadcast_update(task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id)
+                await _broadcast_update(
+                    task_id,
+                    sm.state.value,
+                    evidence,
+                    TaskState.VERIFYING.value,
+                    corr_id,
+                )
                 return {
                     "task_id": task_id,
                     "state": sm.state.value,
@@ -546,8 +654,17 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             sm.transition(TaskState.WAITING_FOR_APPROVAL)
             summary = f"Approval required ({mandatory_reason.value}) — review in Approvals tab."
             app.state.task_summaries[task_id] = summary
-            audit.record("dashboard_task_waiting_approval", {"task_id": task_id, "action_id": act.action_id})
-            await _broadcast_update(task_id, sm.state.value, summary, TaskState.POLICY_VALIDATION.value, corr_id)
+            audit.record(
+                "dashboard_task_waiting_approval",
+                {"task_id": task_id, "action_id": act.action_id},
+            )
+            await _broadcast_update(
+                task_id,
+                sm.state.value,
+                summary,
+                TaskState.POLICY_VALIDATION.value,
+                corr_id,
+            )
             return {"task_id": task_id, "state": sm.state.value, "summary": summary}
 
         # Safe dry-run / built-in multi-task skills / screen-aware LLM path
@@ -564,9 +681,15 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             app.state.task_summaries[task_id] = evidence
             audit.record(
                 "dashboard_skills_dispatched",
-                {"task_id": task_id, "count": len(receipts), "kinds": [r.kind for r in receipts]},
+                {
+                    "task_id": task_id,
+                    "count": len(receipts),
+                    "kinds": [r.kind for r in receipts],
+                },
             )
-            await _broadcast_update(task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id)
+            await _broadcast_update(
+                task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id
+            )
             return {
                 "task_id": task_id,
                 "state": sm.state.value,
@@ -576,11 +699,14 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 "screen_shared": False,
                 "active_window": "",
                 "receipts": [
-                    {"kind": r.kind, "status": r.status, "detail": r.detail} for r in receipts
+                    {"kind": r.kind, "status": r.status, "detail": r.detail}
+                    for r in receipts
                 ],
             }
 
-        want_screen = app.state.screen_capture_authorized and _needs_screen_context(body.prompt)
+        want_screen = app.state.screen_capture_authorized and _needs_screen_context(
+            body.prompt
+        )
         screen_ctx = await asyncio.to_thread(
             _collect_screen_context,
             include_screenshot=want_screen and not app.state.vision_disabled,
@@ -611,7 +737,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     system_context=sys_prompt,
                     image_base64=str(screen_ctx["image_base64"]),
                 )
-                evidence = llm_resp.text.strip() or "I didn't get a response back from the model. Try asking again!"
+                evidence = (
+                    llm_resp.text.strip()
+                    or "I didn't get a response back from the model. Try asking again!"
+                )
                 provider_id = llm_resp.provider_id
                 model_id = llm_resp.model_id
             except NoAvailableProviderError as exc:
@@ -635,6 +764,12 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         sm.transition(TaskState.COMPLETED, verification_evidence=evidence)
         app.state.task_summaries[task_id] = evidence
+        app.state.chat_history.append(
+            {"role": "user", "content": body.prompt.strip()[:600]}
+        )
+        app.state.chat_history.append({"role": "assistant", "content": evidence[:600]})
+        if len(app.state.chat_history) > 20:
+            app.state.chat_history = app.state.chat_history[-20:]
         memory.store(
             scope="session",
             session_id="dashboard-session",
@@ -649,7 +784,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 "provider_id": provider_id or "local",
             },
         )
-        await _broadcast_update(task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id)
+        await _broadcast_update(
+            task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id
+        )
         return {
             "task_id": task_id,
             "state": sm.state.value,
@@ -671,13 +808,21 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         if pending is None:
             raise HTTPException(status_code=404, detail="Pending approval not found")
         now = datetime.now(UTC)
-        exp = pending.expiry if pending.expiry.tzinfo else pending.expiry.replace(tzinfo=UTC)
+        exp = (
+            pending.expiry
+            if pending.expiry.tzinfo
+            else pending.expiry.replace(tzinfo=UTC)
+        )
         if now >= exp:
             app.state.pending_actions.pop(action_id, None)
             raise HTTPException(status_code=410, detail="Pending approval has expired")
         audit.record(
             "dashboard_approval_decision",
-            {"action_id": action_id, "approved": body.approved, "approved_by": body.approved_by},
+            {
+                "action_id": action_id,
+                "approved": body.approved,
+                "approved_by": body.approved_by,
+            },
         )
         app.state.pending_actions.pop(action_id, None)
         linked_task_id = app.state.action_to_task.pop(action_id, None)
@@ -691,12 +836,21 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     ev = f"Approved by {body.approved_by} (dry_run simulated execution)"
                     sm.transition(TaskState.COMPLETED, verification_evidence=ev)
                     app.state.task_summaries[linked_task_id] = ev
-                    await _broadcast_update(linked_task_id, sm.state.value, ev, TaskState.VERIFYING.value)
-                else:
-                    sm.transition(TaskState.CANCELLED, reason=f"Denied by {body.approved_by}")
-                    app.state.task_summaries[linked_task_id] = f"Denied by {body.approved_by}"
                     await _broadcast_update(
-                        linked_task_id, sm.state.value, f"Denied by {body.approved_by}", TaskState.WAITING_FOR_APPROVAL.value
+                        linked_task_id, sm.state.value, ev, TaskState.VERIFYING.value
+                    )
+                else:
+                    sm.transition(
+                        TaskState.CANCELLED, reason=f"Denied by {body.approved_by}"
+                    )
+                    app.state.task_summaries[linked_task_id] = (
+                        f"Denied by {body.approved_by}"
+                    )
+                    await _broadcast_update(
+                        linked_task_id,
+                        sm.state.value,
+                        f"Denied by {body.approved_by}",
+                        TaskState.WAITING_FOR_APPROVAL.value,
                     )
         return {
             "action_id": action_id,
@@ -705,17 +859,36 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         }
 
     @app.get("/api/providers")
-    async def list_providers(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def list_providers(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
+        import time as _time
+
         items = []
+        now = _time.monotonic()
         for meta in app.state.provider_meta:
             q = app.state.router.get_quota_state(meta["provider_id"])
-            items.append({
-                **meta,
-                "requests_used": q.requests_used if q else 0,
-                "request_limit": q.request_limit if q else 0,
-                "exhausted": q.exhausted if q else False,
-            })
+            status = "healthy"
+            if q is not None:
+                if q.auth_failed:
+                    status = "auth_failed"
+                elif q.cooldown_until > now:
+                    status = "cooldown"
+                elif q.exhausted:
+                    status = "exhausted"
+            items.append(
+                {
+                    **meta,
+                    "requests_used": q.requests_used if q else 0,
+                    "request_limit": q.request_limit if q else 0,
+                    "exhausted": q.exhausted if q else False,
+                    "tokens_used": q.tokens_used if q else 0,
+                    "last_latency_ms": q.last_latency_ms if q else 0,
+                    "status": status,
+                    "last_error": q.last_error if q else "",
+                }
+            )
         return {"providers": items}
 
     @app.post("/api/providers")
@@ -733,7 +906,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             )
         elif body.kind == "openai_compatible":
             if not body.base_url.strip():
-                raise HTTPException(status_code=400, detail="base_url required for openai_compatible")
+                raise HTTPException(
+                    status_code=400, detail="base_url required for openai_compatible"
+                )
             adapter = OpenAICompatibleAdapter(
                 provider_id=body.provider_id,
                 base_url=body.base_url,
@@ -742,7 +917,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 is_free_tier=body.is_free_tier,
             )
         else:
-            raise HTTPException(status_code=400, detail="kind must be 'gemini' or 'openai_compatible'")
+            raise HTTPException(
+                status_code=400, detail="kind must be 'gemini' or 'openai_compatible'"
+            )
 
         app.state.router.register_provider(adapter, request_limit=body.request_limit)
         # Never store or return raw api_key in metadata or audit logs (SEC_015, SEC_016)
@@ -753,7 +930,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             "is_free_tier": body.is_free_tier,
             "authenticated": adapter.authenticated,
         }
-        app.state.provider_meta = [m for m in app.state.provider_meta if m["provider_id"] != body.provider_id]
+        app.state.provider_meta = [
+            m for m in app.state.provider_meta if m["provider_id"] != body.provider_id
+        ]
         app.state.provider_meta.append(meta)
         app.state.vision_disabled = False
         audit.record("provider_registered", meta)
@@ -765,10 +944,14 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         authorization: str | None = Header(default=None),
     ) -> dict[str, bool]:
         _require_bearer(authorization)
-        app.state.router._adapters = [a for a in app.state.router._adapters if a.provider_id != provider_id]
+        app.state.router._adapters = [
+            a for a in app.state.router._adapters if a.provider_id != provider_id
+        ]
         app.state.router._quotas.pop(provider_id, None)
         before = len(app.state.provider_meta)
-        app.state.provider_meta = [m for m in app.state.provider_meta if m["provider_id"] != provider_id]
+        app.state.provider_meta = [
+            m for m in app.state.provider_meta if m["provider_id"] != provider_id
+        ]
         deleted = len(app.state.provider_meta) < before
         if deleted:
             audit.record("provider_removed", {"provider_id": provider_id})
@@ -826,7 +1009,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 act = ActionRequest.model_validate(raw_act)
                 app.state.pending_actions[act.action_id] = act
                 app.state.action_to_task[act.action_id] = task_id
-                app.state.voice_ctx.update_from_receipts(receipts, pending_approval_id=act.action_id)
+                app.state.voice_ctx.update_from_receipts(
+                    receipts, pending_approval_id=act.action_id
+                )
                 sm.transition(TaskState.WAITING_FOR_APPROVAL)
             else:
                 app.state.voice_ctx.update_from_receipts(receipts)
@@ -844,13 +1029,19 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             )
             audit.record(
                 "agent_skills_dispatched",
-                {"task_id": task_id, "count": len(receipts), "kinds": [r.kind for r in receipts]},
+                {
+                    "task_id": task_id,
+                    "count": len(receipts),
+                    "kinds": [r.kind for r in receipts],
+                },
             )
             await _broadcast_update(
                 task_id,
                 sm.state.value,
                 skill_summary,
-                TaskState.POLICY_VALIDATION.value if approval_receipts else TaskState.VERIFYING.value,
+                TaskState.POLICY_VALIDATION.value
+                if approval_receipts
+                else TaskState.VERIFYING.value,
                 corr_id,
             )
             return {
@@ -892,7 +1083,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         stop = EmergencyStopController()
         input_ctrl = SafeInputController(stop)
-        mode_val = "live" if app.state.execution_mode == ExecutionMode.LIVE else "dry_run"
+        mode_val = (
+            "live" if app.state.execution_mode == ExecutionMode.LIVE else "dry_run"
+        )
 
         def _observe() -> dict[str, Any]:
             return _collect_screen_context(
@@ -902,13 +1095,18 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         def _plan_next(step_idx: int, history: list[AgentStepRecord]):
             obs = _observe()
-            past_exps = [r.content for r in memory.retrieve(query=body.goal.strip())[:4]]
+            past_exps = [
+                r.content for r in memory.retrieve(query=body.goal.strip())[:4]
+            ]
             best_rcp = app.state.recipes_store.find_best_recipe(
                 app_name=str(obs["process_name"]),
                 goal=body.goal.strip(),
             )
             if best_rcp is not None and best_rcp.steps:
-                past_exps.insert(0, f"Verified recipe for {best_rcp.app_name}: {' -> '.join(best_rcp.steps)}")
+                past_exps.insert(
+                    0,
+                    f"Verified recipe for {best_rcp.app_name}: {' -> '.join(best_rcp.steps)}",
+                )
             sys_prompt = build_agent_system_prompt(
                 str(obs["window_title"]),
                 str(obs["process_name"]),
@@ -917,9 +1115,12 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 past_experiences=past_exps,
             )
             hist_text = "; ".join(
-                f"step {h.step_index}: {h.action_type} -> {h.status} ({h.observation})" for h in history
+                f"step {h.step_index}: {h.action_type} -> {h.status} ({h.observation})"
+                for h in history
             )
-            prompt = f"Goal: {body.goal}\nStep: {step_idx}\nHistory: {hist_text or 'none'}"
+            prompt = (
+                f"Goal: {body.goal}\nStep: {step_idx}\nHistory: {hist_text or 'none'}"
+            )
             resp = _route_with_vision_fallback(
                 prompt=prompt,
                 system_context=sys_prompt,
@@ -991,12 +1192,27 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     obs = res.detail
                 elif act == "GET_ACTIVE_WINDOW":
                     w = get_active_window()
-                    obs = f"Active window: '{w.title}' ({w.process_name})" if w else "No active window"
+                    obs = (
+                        f"Active window: '{w.title}' ({w.process_name})"
+                        if w
+                        else "No active window"
+                    )
                 else:
-                    return AgentStepRecord(step_idx, proposed.thought, act, p, "denied", f"Unsupported: {act}")
-                return AgentStepRecord(step_idx, proposed.thought, act, p, "completed", obs)
+                    return AgentStepRecord(
+                        step_idx,
+                        proposed.thought,
+                        act,
+                        p,
+                        "denied",
+                        f"Unsupported: {act}",
+                    )
+                return AgentStepRecord(
+                    step_idx, proposed.thought, act, p, "completed", obs
+                )
             except Exception as exc:  # noqa: BLE001
-                return AgentStepRecord(step_idx, proposed.thought, act, p, "error", str(exc))
+                return AgentStepRecord(
+                    step_idx, proposed.thought, act, p, "error", str(exc)
+                )
 
         try:
             sm.transition(TaskState.EXECUTING, policy_approved=True)
@@ -1010,11 +1226,29 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             sm.transition(TaskState.OBSERVING)
             sm.transition(TaskState.VERIFYING)
             summary = steps[-1].observation if steps else "No steps executed."
-            if mode_val == "dry_run" and any(s.status == "completed" and s.action_type in ("CLICK_COORDINATE", "CLICK_ELEMENT", "TYPE_TEXT", "TYPE_INTO_ELEMENT", "PRESS_KEY", "SCROLL") for s in steps):
+            if mode_val == "dry_run" and any(
+                s.status == "completed"
+                and s.action_type
+                in (
+                    "CLICK_COORDINATE",
+                    "CLICK_ELEMENT",
+                    "TYPE_TEXT",
+                    "TYPE_INTO_ELEMENT",
+                    "PRESS_KEY",
+                    "SCROLL",
+                )
+                for s in steps
+            ):
                 summary += " (Simulated in DRY RUN mode — switch to LIVE in the header for real clicks/typing.)"
             sm.transition(TaskState.COMPLETED, verification_evidence=summary)
             # Record structured app recipe for genuine experience-based learning
-            act_steps = [f"{s.action_type}:{s.parameters.get('element_name') or s.parameters.get('key') or ''}".rstrip(":") for s in steps if s.status == "completed"]
+            act_steps = [
+                f"{s.action_type}:{s.parameters.get('element_name') or s.parameters.get('key') or ''}".rstrip(
+                    ":"
+                )
+                for s in steps
+                if s.status == "completed"
+            ]
             if act_steps:
                 app.state.recipes_store.record_success(
                     app_name="desktop",
@@ -1039,8 +1273,13 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             category="experience",
             content=f"Agent goal: '{body.goal.strip()[:80]}' -> {summary[:160]}",
         )
-        audit.record("agent_run_completed", {"task_id": task_id, "step_count": len(steps), "mode": mode_val})
-        await _broadcast_update(task_id, sm.state.value, summary, TaskState.VERIFYING.value, corr_id)
+        audit.record(
+            "agent_run_completed",
+            {"task_id": task_id, "step_count": len(steps), "mode": mode_val},
+        )
+        await _broadcast_update(
+            task_id, sm.state.value, summary, TaskState.VERIFYING.value, corr_id
+        )
         return {
             "task_id": task_id,
             "state": sm.state.value,
@@ -1075,8 +1314,12 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         elif body.execution_mode == ExecutionMode.DRY_RUN.value:
             app.state.execution_mode = ExecutionMode.DRY_RUN
         else:
-            raise HTTPException(status_code=400, detail="execution_mode must be 'dry_run' or 'live'")
-        audit.record("execution_mode_changed", {"execution_mode": app.state.execution_mode.value})
+            raise HTTPException(
+                status_code=400, detail="execution_mode must be 'dry_run' or 'live'"
+            )
+        audit.record(
+            "execution_mode_changed", {"execution_mode": app.state.execution_mode.value}
+        )
         return {"execution_mode": app.state.execution_mode.value}
 
     @app.post("/api/screen/permission")
@@ -1086,7 +1329,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     ) -> dict[str, Any]:
         _require_bearer(authorization)
         app.state.screen_capture_authorized = body.authorized
-        audit.record("screen_capture_permission", {"authorized": app.state.screen_capture_authorized})
+        audit.record(
+            "screen_capture_permission",
+            {"authorized": app.state.screen_capture_authorized},
+        )
         return {"authorized": app.state.screen_capture_authorized}
 
     @app.get("/api/screen/preview")
@@ -1151,7 +1397,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         except HTTPException:
             raise
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=f"Screen preview unavailable: {exc}") from exc
+            raise HTTPException(
+                status_code=503, detail=f"Screen preview unavailable: {exc}"
+            ) from exc
 
     @app.get("/api/windows")
     async def list_windows(
@@ -1168,7 +1416,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 from ctypes import wintypes
 
                 user32 = ctypes.windll.user32
-                WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+                WNDENUMPROC = ctypes.WINFUNCTYPE(
+                    ctypes.c_bool, wintypes.HWND, wintypes.LPARAM
+                )
 
                 def _cb(hwnd: int, _lparam: int) -> bool:
                     if not user32.IsWindowVisible(hwnd):
@@ -1192,7 +1442,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         return {"authorized": True, "windows": windows}
 
     @app.get("/api/skills/timers")
-    async def list_timers(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def list_timers(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
         return {"timers": [t.__dict__ for t in app.state.skills_store.list_timers()]}
 
@@ -1202,8 +1454,13 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _require_bearer(authorization)
-        rec = app.state.skills_store.create_timer(label=body.label, duration_seconds=body.duration_seconds)
-        audit.record("skill_timer_created", {"timer_id": rec.timer_id, "duration_seconds": rec.duration_seconds})
+        rec = app.state.skills_store.create_timer(
+            label=body.label, duration_seconds=body.duration_seconds
+        )
+        audit.record(
+            "skill_timer_created",
+            {"timer_id": rec.timer_id, "duration_seconds": rec.duration_seconds},
+        )
         return rec.__dict__
 
     @app.delete("/api/skills/timers/{timer_id}")
@@ -1215,7 +1472,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         return {"deleted": app.state.skills_store.delete_timer(timer_id)}
 
     @app.get("/api/skills/alarms")
-    async def list_alarms(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def list_alarms(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
         return {"alarms": [a.__dict__ for a in app.state.skills_store.list_alarms()]}
 
@@ -1230,7 +1489,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             time_hhmm=body.time_hhmm,
             recurrence=body.recurrence,
         )
-        audit.record("skill_alarm_created", {"alarm_id": rec.alarm_id, "time_hhmm": rec.time_hhmm})
+        audit.record(
+            "skill_alarm_created",
+            {"alarm_id": rec.alarm_id, "time_hhmm": rec.time_hhmm},
+        )
         return rec.__dict__
 
     @app.patch("/api/skills/alarms/{alarm_id}")
@@ -1251,7 +1513,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         return {"deleted": app.state.skills_store.delete_alarm(alarm_id)}
 
     @app.get("/api/skills/todos")
-    async def list_todos(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def list_todos(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
         return {"todos": [t.__dict__ for t in app.state.skills_store.list_todos()]}
 
@@ -1261,7 +1525,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _require_bearer(authorization)
-        rec = app.state.skills_store.create_todo(title=body.title, priority=body.priority)
+        rec = app.state.skills_store.create_todo(
+            title=body.title, priority=body.priority
+        )
         audit.record("skill_todo_created", {"todo_id": rec.todo_id})
         return rec.__dict__
 
@@ -1272,7 +1538,11 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         authorization: str | None = Header(default=None),
     ) -> dict[str, bool]:
         _require_bearer(authorization)
-        return {"updated": app.state.skills_store.set_todo_completed(todo_id, body.completed)}
+        return {
+            "updated": app.state.skills_store.set_todo_completed(
+                todo_id, body.completed
+            )
+        }
 
     @app.delete("/api/skills/todos/{todo_id}")
     async def delete_todo(
@@ -1283,21 +1553,31 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         return {"deleted": app.state.skills_store.delete_todo(todo_id)}
 
     @app.get("/api/skills/supported")
-    async def list_supported_skills(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def list_supported_skills(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
+        combined = sorted(
+            set(app.state.skills_dispatcher.installed_apps.keys())
+            | set(app.state.skills_dispatcher.uwp_apps.keys())
+        )
         return {
             "websites": sorted(KNOWN_WEBSITES.keys()),
             "apps": sorted(ALLOWED_APPS.keys()),
-            "installed_apps": sorted(app.state.skills_dispatcher.installed_apps.keys())[:80],
+            "installed_apps": combined[:100],
         }
 
     @app.get("/api/voice/context")
-    async def get_voice_context(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def get_voice_context(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
         return app.state.voice_ctx.to_dict()
 
     @app.get("/api/skills/recipes")
-    async def list_recipes(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def list_recipes(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
         return {"recipes": [r.__dict__ for r in app.state.recipes_store.list_recipes()]}
 
@@ -1310,7 +1590,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         return {"deleted": app.state.recipes_store.delete_recipe(recipe_id)}
 
     @app.get("/api/memory")
-    async def list_memory(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    async def list_memory(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
         _require_bearer(authorization)
         records = memory.retrieve()
         return {
@@ -1350,7 +1632,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         app.state.execution_mode = ExecutionMode.DRY_RUN
         audit.record(
             "dashboard_emergency_stop",
-            {"interrupted_tasks": interrupted, "cancelled_approvals": cancelled_approvals},
+            {
+                "interrupted_tasks": interrupted,
+                "cancelled_approvals": cancelled_approvals,
+            },
         )
         return {
             "status": "INTERRUPTED",
@@ -1392,7 +1677,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                         _make_envelope(
                             MessageType.ERROR,
                             session.session_id if session else "unauthenticated",
-                            raw.get("device_id", "unknown") if isinstance(raw, dict) else "unknown",
+                            raw.get("device_id", "unknown")
+                            if isinstance(raw, dict)
+                            else "unknown",
                             err.correlation_id,
                             err.to_payload(),
                         )
@@ -1407,7 +1694,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                             "Invalid session token.",
                             correlation_id=env.correlation_id,
                         )
-                        audit.record("auth_failed", {"device_id": env.device_id, "token": token})
+                        audit.record(
+                            "auth_failed", {"device_id": env.device_id, "token": token}
+                        )
                         await websocket.send_json(
                             _make_envelope(
                                 MessageType.ERROR,
@@ -1422,13 +1711,18 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
                     session_id = str(uuid.uuid4())
                     try:
-                        platform_str = env.payload.get("platform", PlatformType.TEST_FAKE.value)
+                        platform_str = env.payload.get(
+                            "platform", PlatformType.TEST_FAKE.value
+                        )
                         platform_val = PlatformType(platform_str)
                         supported = [
                             ActionType(a)
                             for a in env.payload.get(
                                 "supported_actions",
-                                [ActionType.INSPECT_SCREEN.value, ActionType.GET_ACTIVE_WINDOW.value],
+                                [
+                                    ActionType.INSPECT_SCREEN.value,
+                                    ActionType.GET_ACTIVE_WINDOW.value,
+                                ],
                             )
                         ]
                     except (TypeError, ValueError) as exc:
@@ -1459,7 +1753,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                         supported_actions=supported,
                         authenticated=True,
                     )
-                    audit.record("auth_success", {"session_id": session_id, "device_id": env.device_id})
+                    audit.record(
+                        "auth_success",
+                        {"session_id": session_id, "device_id": env.device_id},
+                    )
                     app.state.ws_clients.add(websocket)
                     app.state.devices[session_id] = {
                         "device_id": env.device_id,
@@ -1473,7 +1770,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                             session.session_id,
                             session.device_id,
                             env.correlation_id,
-                            {"authenticated": True, "execution_mode": session.execution_mode.value},
+                            {
+                                "authenticated": True,
+                                "execution_mode": session.execution_mode.value,
+                            },
                         )
                     )
                     continue
@@ -1527,7 +1827,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     try:
                         action = validator.validate_action(env.payload)
                         decision = policy.evaluate(action, session)
-                        audit.record("policy_decision", decision.model_dump(mode="json"))
+                        audit.record(
+                            "policy_decision", decision.model_dump(mode="json")
+                        )
 
                         if decision.decision == PolicyDecisionType.DENY:
                             raise ProtocolError(
@@ -1604,7 +1906,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                             )
                         decision = policy.evaluate(pending, session, approval=approval)
                         app.state.pending_actions.pop(approval.action_id, None)
-                        audit.record("approval_verified", decision.model_dump(mode="json"))
+                        audit.record(
+                            "approval_verified", decision.model_dump(mode="json")
+                        )
                         await websocket.send_json(
                             _make_envelope(
                                 MessageType.ACTION_RESULT,
