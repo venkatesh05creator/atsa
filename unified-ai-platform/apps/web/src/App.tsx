@@ -77,6 +77,7 @@ export function App() {
   const [recipes, setRecipes] = useState<AppRecipe[]>([]);
   const [windowsList, setWindowsList] = useState<DesktopWindow[]>([]);
   const [ttsEnabled, setTtsEnabled] = useState(false);
+  const [voiceAutoSend, setVoiceAutoSend] = useState(false);
   const [newTodoTitle, setNewTodoTitle] = useState('');
   const [newTimerMin, setNewTimerMin] = useState('5');
   const [newTimerLabel, setNewTimerLabel] = useState('');
@@ -102,14 +103,17 @@ export function App() {
   const [voiceNote, setVoiceNote] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const seenTaskIdsRef = useRef<Set<string>>(new Set());
+  const sendTextRef = useRef<((text: string) => Promise<void>) | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   const speakText = useCallback(
     (text: string) => {
       if (!ttsEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+      const clean = text.replace(/\bDONE\b/g, '').replace(/[*_`#]+/g, '').trim();
+      if (!clean) return;
       try {
         window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text.slice(0, 400));
+        const utter = new SpeechSynthesisUtterance(clean.slice(0, 400));
         utter.rate = 1.02;
         window.speechSynthesis.speak(utter);
       } catch {
@@ -174,12 +178,20 @@ export function App() {
     rec.continuous = false;
     rec.onresult = (ev) => {
       let transcript = '';
+      let isFinal = false;
       for (let i = 0; i < ev.results.length; i += 1) {
         transcript += ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) isFinal = true;
       }
-      // Push-to-confirm: place transcript into input box, never auto-submit
-      setPrompt(transcript.trim());
-      setVoiceNote('Review transcript and click Send to confirm.');
+      const cleaned = transcript.trim();
+      setPrompt(cleaned);
+      if (voiceAutoSend && isFinal && cleaned) {
+        setVoiceNote(`Voice sent: "${cleaned}"`);
+        stopVoice();
+        void sendTextRef.current?.(cleaned);
+      } else {
+        setVoiceNote(voiceAutoSend ? 'Listening...' : 'Review transcript and click Send to confirm.');
+      }
     };
     rec.onerror = (ev) => {
       setVoiceNote(`Voice error: ${ev.error}`);
@@ -385,73 +397,84 @@ export function App() {
     }
   };
 
-  const handleSubmitTask = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeToken || !prompt.trim() || isSending) return;
-    const text = prompt.trim();
-    setPrompt('');
-    setIsSending(true);
-    setChat((prev) => [
-      ...prev,
-      { id: crypto.randomUUID(), role: 'user', text, timestamp: new Date().toISOString() },
-    ]);
-    try {
-      const client = new DashboardApiClient(activeToken);
-      if (composerMode === 'agent') {
-        const res = await client.runAgent(text, 5, screenAuthorized);
-        seenTaskIdsRef.current.add(res.task_id);
-        setChat((prev) =>
-          upsertChatByTaskId(prev, {
-            id: crypto.randomUUID(),
-            taskId: res.task_id,
-            role: 'assistant',
-            text: cleanAssistantText(res.summary),
-            state: res.state,
-            providerBadge: `agent · ${res.execution_mode}`,
-            screenShared: screenAuthorized,
-            steps: res.steps,
-            timestamp: new Date().toISOString(),
-          }),
-        );
-        speakText(cleanAssistantText(res.summary));
-      } else {
-        const res = await client.submitTask(text);
-        seenTaskIdsRef.current.add(res.task_id);
-        const badge =
-          res.provider_id && res.model_id ? `${res.provider_id} · ${res.model_id}` : undefined;
-        setChat((prev) =>
-          upsertChatByTaskId(prev, {
-            id: crypto.randomUUID(),
-            taskId: res.task_id,
-            role: 'assistant',
-            text: cleanAssistantText(res.summary),
-            state: res.state,
-            providerBadge: badge,
-            screenShared: res.screen_shared,
-            receipts: res.receipts,
-            timestamp: new Date().toISOString(),
-          }),
-        );
-        speakText(cleanAssistantText(res.summary));
-      }
-      setError(null);
-      await refresh(activeToken);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Request failed';
-      setError(msg);
+  const sendMessageText = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!activeToken || !text || isSending) return;
+      setPrompt('');
+      setIsSending(true);
       setChat((prev) => [
         ...prev,
-        {
-          id: crypto.randomUUID(),
-          role: 'system',
-          text: msg,
-          state: 'ERROR',
-          timestamp: new Date().toISOString(),
-        },
+        { id: crypto.randomUUID(), role: 'user', text, timestamp: new Date().toISOString() },
       ]);
-    } finally {
-      setIsSending(false);
-    }
+      try {
+        const client = new DashboardApiClient(activeToken);
+        if (composerMode === 'agent') {
+          const res = await client.runAgent(text, 5, screenAuthorized);
+          seenTaskIdsRef.current.add(res.task_id);
+          setChat((prev) =>
+            upsertChatByTaskId(prev, {
+              id: crypto.randomUUID(),
+              taskId: res.task_id,
+              role: 'assistant',
+              text: cleanAssistantText(res.summary),
+              state: res.state,
+              providerBadge: `agent · ${res.execution_mode}`,
+              screenShared: screenAuthorized,
+              steps: res.steps,
+              timestamp: new Date().toISOString(),
+            }),
+          );
+          speakText(cleanAssistantText(res.summary));
+        } else {
+          const res = await client.submitTask(text);
+          seenTaskIdsRef.current.add(res.task_id);
+          const badge =
+            res.provider_id && res.model_id ? `${res.provider_id} · ${res.model_id}` : undefined;
+          setChat((prev) =>
+            upsertChatByTaskId(prev, {
+              id: crypto.randomUUID(),
+              taskId: res.task_id,
+              role: 'assistant',
+              text: cleanAssistantText(res.summary),
+              state: res.state,
+              providerBadge: badge,
+              screenShared: res.screen_shared,
+              receipts: res.receipts,
+              timestamp: new Date().toISOString(),
+            }),
+          );
+          speakText(cleanAssistantText(res.summary));
+        }
+        setError(null);
+        await refresh(activeToken);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Request failed';
+        setError(msg);
+        setChat((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            role: 'system',
+            text: msg,
+            state: 'ERROR',
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      } finally {
+        setIsSending(false);
+      }
+    },
+    [activeToken, composerMode, isSending, refresh, screenAuthorized, speakText],
+  );
+
+  useEffect(() => {
+    sendTextRef.current = sendMessageText;
+  }, [sendMessageText]);
+
+  const handleSubmitTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await sendMessageText(prompt);
   };
 
   const handleApproval = async (actionId: string, approved: boolean) => {
@@ -684,13 +707,32 @@ export function App() {
                         </div>
                         <button
                           type="button"
-                          onClick={() => setTtsEnabled((v) => !v)}
+                          onClick={() => {
+                            const next = !ttsEnabled;
+                            setTtsEnabled(next);
+                            if (next && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+                              // Unlock browser speech synthesis inside user gesture
+                              window.speechSynthesis.cancel();
+                              const u = new SpeechSynthesisUtterance('Voice reply on.');
+                              window.speechSynthesis.speak(u);
+                            }
+                          }}
                           className={`px-2.5 py-1 rounded text-[11px] font-medium ${
                             ttsEnabled ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'
                           }`}
                           title="Speak ASTA replies aloud"
                         >
                           {ttsEnabled ? 'Voice Reply: ON' : 'Voice Reply: OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVoiceAutoSend((v) => !v)}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${
+                            voiceAutoSend ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-300'
+                          }`}
+                          title="Automatically send voice commands when you finish speaking"
+                        >
+                          {voiceAutoSend ? 'Auto-Send: ON' : 'Auto-Send: OFF'}
                         </button>
                         <button
                           type="button"
@@ -753,9 +795,12 @@ export function App() {
                                 ))}
                               </div>
                             )}
-                            {entry.steps && entry.steps.length > 0 && (
+                            {entry.steps &&
+                              entry.steps.filter((s) => !(s.action_type === 'DONE' || s.action_type === 'ASK_USER')).length > 0 && (
                               <ol className="mt-2 space-y-1 border-t border-slate-800 pt-2 text-[11px]">
-                                {entry.steps.map((s) => (
+                                {entry.steps
+                                  .filter((s) => !(s.action_type === 'DONE' || s.action_type === 'ASK_USER'))
+                                  .map((s) => (
                                   <li key={s.step_index} className="rounded bg-slate-950 px-2 py-1 border border-slate-800/80">
                                     <div className="flex justify-between">
                                       <span className="font-mono text-amber-300">

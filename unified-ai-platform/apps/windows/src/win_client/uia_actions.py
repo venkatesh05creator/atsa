@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 from .emergency_stop import EmergencyStopController
 from .input import InputResult, SafeInputController
@@ -123,7 +123,7 @@ def click_element_by_name(
     emergency_stop: EmergencyStopController,
     screen_capture_authorized: bool,
     input_authorized: bool,
-    execution_mode: str = "dry_run",
+    execution_mode: Literal["dry_run", "live"] = "dry_run",
     tree_provider: Callable[[], Any] | None = None,
 ) -> InputResult:
     """Locate a UI element by name and click its center safely."""
@@ -151,7 +151,7 @@ def type_into_element_by_name(
     emergency_stop: EmergencyStopController,
     screen_capture_authorized: bool,
     input_authorized: bool,
-    execution_mode: str = "dry_run",
+    execution_mode: Literal["dry_run", "live"] = "dry_run",
     tree_provider: Callable[[], Any] | None = None,
 ) -> InputResult:
     """Focus a named UI element and type text into it safely."""

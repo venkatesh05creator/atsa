@@ -35,7 +35,7 @@ class OpenAICompatibleAdapter:
         model_id: str,
         api_key: str = "",
         is_free_tier: bool = True,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 12.0,
         client: Optional[httpx.Client] = None,
     ) -> None:
         self.provider_id = provider_id
@@ -119,7 +119,7 @@ class GeminiAdapter:
         model_id: str = "gemini-2.0-flash",
         api_key: str,
         is_free_tier: bool = True,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 12.0,
         client: Optional[httpx.Client] = None,
     ) -> None:
         self.provider_id = provider_id

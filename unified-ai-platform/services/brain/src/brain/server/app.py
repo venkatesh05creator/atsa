@@ -169,6 +169,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
     app.state.provider_meta = provider_meta
     app.state.screen_capture_authorized = False
+    app.state.vision_disabled = False
     app.state.execution_mode = ExecutionMode.DRY_RUN
     app.state.tasks = tasks
     app.state.task_summaries = task_summaries
@@ -285,15 +286,25 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                             pass
                     if include_screenshot:
                         scaled = img
-                        if scaled.width > 960:
-                            scaled = scaled.resize((960, max(1, int(scaled.height * (960 / scaled.width)))))
+                        if scaled.width > 640:
+                            scaled = scaled.resize((640, max(1, int(scaled.height * (640 / scaled.width)))))
                         buf = io.BytesIO()
-                        scaled.save(buf, format="JPEG", quality=65)
+                        scaled.save(buf, format="JPEG", quality=55)
                         ctx["image_base64"] = base64.b64encode(buf.getvalue()).decode("ascii")
             except Exception:
                 pass
 
         return ctx
+
+    def _needs_screen_context(prompt: str) -> bool:
+        """Only run heavy UIA/OCR/screenshot capture when the prompt actually references the screen."""
+        low = prompt.lower()
+        triggers = (
+            "screen", "window", "page", "tab", "click", "read", "button", "icon",
+            "look", "see", "visible", "shown", "display", "what's on", "what is on",
+            "describe", "check", "find", "where", "desktop", "app", "browser",
+        )
+        return any(t in low for t in triggers)
 
     def _route_with_vision_fallback(
         *,
@@ -301,8 +312,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         system_context: str,
         image_base64: str,
     ):
-        """Try VISION when an image is attached; fall back cleanly to text+OCR if rejected."""
-        if image_base64:
+        """Try VISION when an image is attached; remember failures to avoid repeating slow timeouts."""
+        if image_base64 and not app.state.vision_disabled:
             try:
                 return app.state.router.route(
                     ProviderRequest(
@@ -313,7 +324,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     )
                 )
             except NoAvailableProviderError:
-                pass
+                app.state.vision_disabled = True
         return app.state.router.route(
             ProviderRequest(
                 prompt=prompt,
@@ -501,7 +512,12 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 ],
             }
 
-        screen_ctx = await asyncio.to_thread(_collect_screen_context, include_screenshot=True, include_ocr=True)
+        want_screen = app.state.screen_capture_authorized and _needs_screen_context(body.prompt)
+        screen_ctx = await asyncio.to_thread(
+            _collect_screen_context,
+            include_screenshot=want_screen and not app.state.vision_disabled,
+            include_ocr=want_screen,
+        )
         win_title = str(screen_ctx["window_title"])
         win_proc = str(screen_ctx["process_name"])
         win_context = f"Active window: '{win_title}' ({win_proc})" if win_title else ""
@@ -671,6 +687,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         }
         app.state.provider_meta = [m for m in app.state.provider_meta if m["provider_id"] != body.provider_id]
         app.state.provider_meta.append(meta)
+        app.state.vision_disabled = False
         audit.record("provider_registered", meta)
         return meta
 
@@ -803,7 +820,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         stop = EmergencyStopController()
         input_ctrl = SafeInputController(stop)
-        mode_val = app.state.execution_mode.value
+        mode_val = "live" if app.state.execution_mode == ExecutionMode.LIVE else "dry_run"
 
         def _observe() -> dict[str, Any]:
             return _collect_screen_context(
