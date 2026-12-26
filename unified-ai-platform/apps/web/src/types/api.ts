@@ -63,6 +63,8 @@ export interface ScreenPreview {
   dpi_scale: number;
   element_count: number;
   redacted_password_count: number;
+  is_black?: boolean;
+  capture_backend?: string;
   image_data_url: string;
   captured_at: string;
 }

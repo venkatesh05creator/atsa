@@ -27,6 +27,7 @@ export function App() {
   const [provKey, setProvKey] = useState('');
   const [screenAuthorized, setScreenAuthorized] = useState(false);
   const [screenPreview, setScreenPreview] = useState<ScreenPreview | null>(null);
+  const [liveFeed, setLiveFeed] = useState(false);
   const [showLiveModal, setShowLiveModal] = useState(false);
   const [prompt, setPrompt] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -195,6 +196,23 @@ export function App() {
     };
   }, [activeToken, refresh]);
 
+  useEffect(() => {
+    if (!activeToken || !screenAuthorized || !liveFeed) return;
+    const id = window.setInterval(() => {
+      void new DashboardApiClient(activeToken)
+        .fetchScreenPreview()
+        .then((frame) => {
+          setScreenPreview(frame);
+          setError(null);
+        })
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : 'Live screen feed error');
+          setLiveFeed(false);
+        });
+    }, 1500);
+    return () => window.clearInterval(id);
+  }, [activeToken, screenAuthorized, liveFeed]);
+
   const handleConnect = (e: React.FormEvent) => {
     e.preventDefault();
     if (!tokenInput.trim()) return;
@@ -242,6 +260,7 @@ export function App() {
     await new DashboardApiClient(activeToken).emergencyStop();
     setScreenAuthorized(false);
     setScreenPreview(null);
+    setLiveFeed(false);
     setChat((prev) => [
       ...prev,
       {
@@ -477,6 +496,16 @@ export function App() {
                     <button
                       type="button"
                       disabled={!screenAuthorized}
+                      onClick={() => setLiveFeed((v) => !v)}
+                      className={`px-3 py-1.5 rounded text-xs font-medium disabled:opacity-40 ${
+                        liveFeed ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                      }`}
+                    >
+                      {liveFeed ? 'Live Feed: ON (Stop)' : 'Live Feed: OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!screenAuthorized}
                       onClick={async () => {
                         if (!activeToken) return;
                         try {
@@ -496,6 +525,12 @@ export function App() {
 
                 {screenPreview ? (
                   <div className="space-y-3">
+                    {screenPreview.is_black && (
+                      <div className="rounded border border-amber-600 bg-amber-950/60 px-3 py-2 text-xs text-amber-200">
+                        Captured frame appears blank/black (backend: {screenPreview.capture_backend ?? 'unknown'}).
+                        Check if the screen is locked, on a UAC secure desktop, or showing DRM-protected video.
+                      </div>
+                    )}
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs">
                       <div className="rounded bg-slate-950 p-2">
                         <span className="text-slate-400 block">Window</span>

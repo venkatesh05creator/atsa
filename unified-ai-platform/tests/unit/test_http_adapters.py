@@ -67,3 +67,51 @@ def test_gemini_adapter_success() -> None:
     resp = adapter.generate(ProviderRequest(prompt="Say hello"), adapter.models[0])
     assert resp.text == "Hello from Gemini"
     assert resp.completion_tokens == 3
+
+
+def test_multimodal_image_payload_serialization() -> None:
+    import json
+
+    captured_oa: dict = {}
+
+    def oa_handler(request: httpx.Request) -> httpx.Response:
+        captured_oa.update(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "I see a button"}}]})
+
+    oa = OpenAICompatibleAdapter(
+        provider_id="oa-vis",
+        base_url="https://example.com/v1",
+        model_id="vision-model",
+        api_key="dummy",
+        client=httpx.Client(transport=httpx.MockTransport(oa_handler)),
+    )
+    oa.generate(
+        ProviderRequest(
+            prompt="What is on screen?",
+            required_capability=ModelCapability.VISION,
+            image_base64="AAAA",
+        ),
+        oa.models[0],
+    )
+    assert captured_oa["messages"][0]["content"][1]["type"] == "image_url"
+    assert "data:image/jpeg;base64,AAAA" in captured_oa["messages"][0]["content"][1]["image_url"]["url"]
+
+    captured_gem: dict = {}
+
+    def gem_handler(request: httpx.Request) -> httpx.Response:
+        captured_gem.update(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": "ok"}]}}]})
+
+    gem = GeminiAdapter(
+        api_key="dummy",
+        client=httpx.Client(transport=httpx.MockTransport(gem_handler)),
+    )
+    gem.generate(
+        ProviderRequest(
+            prompt="Describe",
+            required_capability=ModelCapability.VISION,
+            image_base64="BBBB",
+        ),
+        gem.models[0],
+    )
+    assert captured_gem["contents"][0]["parts"][1]["inline_data"]["data"] == "BBBB"

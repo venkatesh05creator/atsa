@@ -29,3 +29,12 @@ where = ["src", "../model-router/src", "../research/src", "../voice/src"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 pythonpath = ["src", "../model-router/src", "../research/src", "../voice/src"]
+
+[tool.pyrefly]
+search-path = [
+    "src",
+    "../model-router/src",
+    "../research/src",
+    "../voice/src",
+    "../../apps/windows/src",
+]

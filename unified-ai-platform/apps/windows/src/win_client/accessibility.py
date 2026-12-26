@@ -44,8 +44,18 @@ def read_foreground_accessibility_tree(
         raise PermissionError("Accessibility tree read denied: screen_capture_authorized is False.")
 
     uia = _get_uia_client()
-    root = uia.GetRootElement()
-    if root is None:
+    root = None
+    try:
+        import ctypes
+
+        hwnd = ctypes.WinDLL("user32", use_last_error=True).GetForegroundWindow()
+        if hwnd:
+            root = uia.ElementFromHandle(hwnd)
+    except Exception:
+        root = None
+    if not root:
+        root = uia.GetRootElement()
+    if not root:
         return None
 
     walker = uia.ControlViewWalker

@@ -46,7 +46,11 @@ class OpenAICompatibleAdapter:
         self.models = [
             ModelDescriptor(
                 model_id=model_id,
-                capabilities=frozenset({ModelCapability.TEXT_PLANNING, ModelCapability.TOOL_CALLING}),
+                capabilities=frozenset({
+                    ModelCapability.TEXT_PLANNING,
+                    ModelCapability.TOOL_CALLING,
+                    ModelCapability.VISION,
+                }),
                 is_free_tier=is_free_tier,
             )
         ]
@@ -61,7 +65,19 @@ class OpenAICompatibleAdapter:
         messages = []
         if request.context_summary:
             messages.append({"role": "system", "content": f"Context: {request.context_summary}"})
-        messages.append({"role": "user", "content": request.prompt})
+        if request.image_base64:
+            messages.append({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": request.prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{request.image_mime_type};base64,{request.image_base64}"},
+                    },
+                ],
+            })
+        else:
+            messages.append({"role": "user", "content": request.prompt})
 
         payload = {"model": model.model_id, "messages": messages}
         url = f"{self.base_url}/chat/completions"
@@ -130,7 +146,15 @@ class GeminiAdapter:
             if request.context_summary
             else request.prompt
         )
-        payload = {"contents": [{"parts": [{"text": prompt_text}]}]}
+        parts: list[dict] = [{"text": prompt_text}]
+        if request.image_base64:
+            parts.append({
+                "inline_data": {
+                    "mime_type": request.image_mime_type,
+                    "data": request.image_base64,
+                }
+            })
+        payload = {"contents": [{"parts": parts}]}
 
         try:
             if self._client is not None:

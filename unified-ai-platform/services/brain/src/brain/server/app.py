@@ -18,6 +18,12 @@ from model_router.http_adapters import GeminiAdapter, OpenAICompatibleAdapter
 from model_router.router import ModelRouter
 
 from ..memory.store import MemoryEngine
+from ..orchestrator.agent_loop import (
+    AgentStepRecord,
+    build_agent_system_prompt,
+    parse_model_step,
+    run_bounded_loop,
+)
 from ..policy.audit import AuditLogger
 from ..policy.engine import PolicyEngine
 from ..protocol.digest import compute_action_digest
@@ -71,6 +77,12 @@ class ExecutionModeBody(BaseModel):
     confirmed: bool = False
 
 
+class AgentRunBody(BaseModel):
+    goal: str
+    max_steps: int = 5
+    include_screenshot: bool = True
+
+
 def _make_envelope(
     message_type: MessageType,
     session_id: str,
@@ -111,15 +123,23 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     app.state.policy = policy
     app.state.memory = memory
     app.state.router = ModelRouter()
-    app.state.provider_meta: list[dict[str, Any]] = []
+    provider_meta: list[dict[str, Any]] = []
+    tasks: dict[str, TaskStateMachine] = {}
+    task_summaries: dict[str, str] = {}
+    action_to_task: dict[str, str] = {}
+    pending_actions: dict[str, Any] = {}
+    devices: dict[str, dict[str, Any]] = {}
+    ws_clients: set[WebSocket] = set()
+
+    app.state.provider_meta = provider_meta
     app.state.screen_capture_authorized = False
     app.state.execution_mode = ExecutionMode.DRY_RUN
-    app.state.tasks: dict[str, TaskStateMachine] = {}
-    app.state.task_summaries: dict[str, str] = {}
-    app.state.action_to_task: dict[str, str] = {}
-    app.state.pending_actions: dict[str, Any] = {}
-    app.state.devices: dict[str, dict[str, Any]] = {}
-    app.state.ws_clients: set[WebSocket] = set()
+    app.state.tasks = tasks
+    app.state.task_summaries = task_summaries
+    app.state.action_to_task = action_to_task
+    app.state.pending_actions = pending_actions
+    app.state.devices = devices
+    app.state.ws_clients = ws_clients
 
     async def _broadcast_update(
         task_id: str,
@@ -405,6 +425,174 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         audit.record("provider_registered", meta)
         return meta
 
+    @app.post("/api/agent/run")
+    async def run_agent(
+        body: AgentRunBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        if not app.state.provider_meta:
+            raise HTTPException(
+                status_code=400,
+                detail="Configure a free-tier AI provider in the Providers tab before running the autonomous agent.",
+            )
+        task_id = f"agent-{uuid.uuid4().hex[:8]}"
+        corr_id = str(uuid.uuid4())
+        sm = TaskStateMachine(task_id, "dashboard-session", corr_id)
+        sm.transition(TaskState.RECEIVED)
+        sm.transition(TaskState.UNDERSTANDING)
+        sm.transition(TaskState.CONTEXT_COLLECTION)
+        sm.transition(TaskState.PERCEPTION)
+        sm.transition(TaskState.PLANNING)
+        sm.transition(TaskState.POLICY_VALIDATION)
+        app.state.tasks[task_id] = sm
+
+        # pyrefly: ignore[missing-import]
+        from win_client.accessibility import read_foreground_accessibility_tree
+        # pyrefly: ignore[missing-import]
+        from win_client.capture import capture_screen
+        # pyrefly: ignore[missing-import]
+        from win_client.emergency_stop import EmergencyStopController
+        # pyrefly: ignore[missing-import]
+        from win_client.input import SafeInputController
+        # pyrefly: ignore[missing-import]
+        from win_client.window import get_active_window
+        from ..perception.accessibility_parser import parse_accessibility_tree
+
+        stop = EmergencyStopController()
+        input_ctrl = SafeInputController(stop)
+        mode_val = app.state.execution_mode.value
+
+        def _observe() -> tuple[str, str, list[str], str]:
+            win = get_active_window()
+            title = win.title if win else ""
+            proc = win.process_name if win else ""
+            names: list[str] = []
+            img_b64 = ""
+            if app.state.screen_capture_authorized:
+                try:
+                    uia_root = read_foreground_accessibility_tree(
+                        screen_capture_authorized=True,
+                        emergency_stop=stop,
+                        max_depth=2,
+                        max_nodes=40,
+                    )
+                    els, _ = parse_accessibility_tree(uia_root)
+                    names = [e.name for e in els if not e.is_password and e.name]
+                except Exception:
+                    pass
+                if body.include_screenshot:
+                    try:
+                        frame = capture_screen(screen_capture_authorized=True, emergency_stop=stop)
+                        if not frame.is_black:
+                            img = frame.image
+                            if img.width > 960:
+                                img = img.resize((960, max(1, int(img.height * (960 / img.width)))))
+                            buf = io.BytesIO()
+                            img.save(buf, format="JPEG", quality=65)
+                            img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                    except Exception:
+                        pass
+            return title, proc, names, img_b64
+
+        def _plan_next(step_idx: int, history: list[AgentStepRecord]):
+            title, proc, names, img_b64 = _observe()
+            sys_prompt = build_agent_system_prompt(title, proc, names)
+            hist_text = "; ".join(
+                f"step {h.step_index}: {h.action_type} -> {h.status} ({h.observation})" for h in history
+            )
+            prompt = f"Goal: {body.goal}\nStep: {step_idx}\nHistory: {hist_text or 'none'}"
+            req_cap = ModelCapability.VISION if img_b64 else ModelCapability.TEXT_PLANNING
+            resp = app.state.router.route(
+                ProviderRequest(
+                    prompt=prompt,
+                    required_capability=req_cap,
+                    context_summary=sys_prompt,
+                    image_base64=img_b64,
+                )
+            )
+            return parse_model_step(resp.text)
+
+        def _exec_step(step_idx: int, proposed) -> AgentStepRecord:
+            act = proposed.action_type
+            p = proposed.parameters
+            try:
+                if act == "CLICK_COORDINATE":
+                    res = input_ctrl.click_coordinate(
+                        int(p.get("x", 0)),
+                        int(p.get("y", 0)),
+                        input_authorized=True,
+                        execution_mode=mode_val,
+                    )
+                    obs = res.detail
+                elif act == "TYPE_TEXT":
+                    res = input_ctrl.type_text(
+                        str(p.get("text", "")),
+                        input_authorized=True,
+                        execution_mode=mode_val,
+                    )
+                    obs = res.detail
+                elif act == "PRESS_KEY":
+                    res = input_ctrl.press_key(
+                        str(p.get("key", "")),
+                        input_authorized=True,
+                        execution_mode=mode_val,
+                    )
+                    obs = res.detail
+                elif act == "SCROLL":
+                    res = input_ctrl.scroll(
+                        int(p.get("delta_y", 0)),
+                        input_authorized=True,
+                        execution_mode=mode_val,
+                    )
+                    obs = res.detail
+                elif act == "GET_ACTIVE_WINDOW":
+                    w = get_active_window()
+                    obs = f"Active window: '{w.title}' ({w.process_name})" if w else "No active window"
+                else:
+                    return AgentStepRecord(step_idx, proposed.thought, act, p, "denied", f"Unsupported: {act}")
+                return AgentStepRecord(step_idx, proposed.thought, act, p, "completed", obs)
+            except Exception as exc:
+                return AgentStepRecord(step_idx, proposed.thought, act, p, "error", str(exc))
+
+        try:
+            sm.transition(TaskState.EXECUTING, policy_approved=True)
+            steps = run_bounded_loop(
+                max_steps=body.max_steps,
+                plan_next=_plan_next,
+                execute_step=_exec_step,
+                is_stopped=lambda: stop.is_stopped,
+            )
+            sm.transition(TaskState.OBSERVING)
+            sm.transition(TaskState.VERIFYING)
+            summary = steps[-1].observation if steps else "No steps executed."
+            sm.transition(TaskState.COMPLETED, verification_evidence=summary)
+        except Exception as exc:
+            summary = f"Agent loop failed: {exc}"
+            sm.transition(TaskState.FAILED, reason=summary)
+            steps = []
+
+        app.state.task_summaries[task_id] = summary
+        audit.record("agent_run_completed", {"task_id": task_id, "step_count": len(steps), "mode": mode_val})
+        await _broadcast_update(task_id, sm.state.value, summary, TaskState.VERIFYING.value, corr_id)
+        return {
+            "task_id": task_id,
+            "state": sm.state.value,
+            "execution_mode": mode_val,
+            "summary": summary,
+            "steps": [
+                {
+                    "step_index": s.step_index,
+                    "thought": s.thought,
+                    "action_type": s.action_type,
+                    "parameters": s.parameters,
+                    "status": s.status,
+                    "observation": s.observation,
+                }
+                for s in steps
+            ],
+        }
+
     @app.post("/api/mode")
     async def set_execution_mode(
         body: ExecutionModeBody,
@@ -431,7 +619,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _require_bearer(authorization)
-        app.state.screen_capture_authorized = bool(body.authorized)
+        app.state.screen_capture_authorized = body.authorized
         audit.record("screen_capture_permission", {"authorized": app.state.screen_capture_authorized})
         return {"authorized": app.state.screen_capture_authorized}
 
@@ -485,6 +673,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 "dpi_scale": round(dpi, 2),
                 "element_count": len(elements),
                 "redacted_password_count": redacted_count,
+                "is_black": frame.is_black,
+                "capture_backend": frame.backend,
                 "image_data_url": f"data:image/jpeg;base64,{b64}",
                 "captured_at": datetime.now(timezone.utc).isoformat(),
             }
@@ -644,6 +834,12 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     )
                     audit.record("auth_success", {"session_id": session_id, "device_id": env.device_id})
                     app.state.ws_clients.add(websocket)
+                    app.state.devices[session_id] = {
+                        "device_id": env.device_id,
+                        "platform": platform_val.value,
+                        "pairing_state": PairingState.PAIRED.value,
+                        "authenticated": True,
+                    }
                     await websocket.send_json(
                         _make_envelope(
                             MessageType.AUTH_ACK,
@@ -810,9 +1006,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     continue
 
         except WebSocketDisconnect:
-            app.state.ws_clients.discard(websocket)
             return
         finally:
             app.state.ws_clients.discard(websocket)
+            if session is not None:
+                app.state.devices.pop(session.session_id, None)
 
     return app

@@ -45,6 +45,8 @@ class ProviderRequest:
     prompt: str
     required_capability: ModelCapability = ModelCapability.TEXT_PLANNING
     context_summary: str = ""
+    image_base64: str = ""
+    image_mime_type: str = "image/jpeg"
 
 
 @dataclass(frozen=True)
