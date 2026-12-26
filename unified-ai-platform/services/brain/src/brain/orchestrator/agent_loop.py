@@ -67,7 +67,7 @@ def parse_model_step(text: str) -> ProposedStep:
     obj = _extract_action_json(stripped)
     if obj is not None:
         act = obj["action_type"].strip().upper()
-        allowed = {t.value for t in ActionType} | {"DONE", "ASK_USER"}
+        allowed = {t.value for t in ActionType} | {"TYPE_INTO_ELEMENT", "DONE", "ASK_USER"}
         if act not in allowed:
             return ProposedStep(
                 thought=str(obj.get("thought", "")),
@@ -164,9 +164,10 @@ def build_agent_system_prompt(
         f"Visible UI elements (password fields redacted): {preview_elements}."
         f"{ocr_part}"
         f"{exp_part}"
+        "Prefer element-name actions (CLICK_ELEMENT / TYPE_INTO_ELEMENT) over raw pixel coordinates.\n"
         "Respond with EITHER natural plain text (to answer directly in a warm, humanized tone) "
         "OR ONLY a single JSON object (no extra prose before it):\n"
-        '{"thought":"...","action_type":"CLICK_COORDINATE|TYPE_TEXT|PRESS_KEY|SCROLL|GET_ACTIVE_WINDOW|DONE|ASK_USER","parameters":{...}}'
+        '{"thought":"...","action_type":"CLICK_ELEMENT|TYPE_INTO_ELEMENT|CLICK_COORDINATE|TYPE_TEXT|PRESS_KEY|SCROLL|GET_ACTIVE_WINDOW|DONE|ASK_USER","parameters":{...}}'
     )
 
 

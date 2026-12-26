@@ -1,6 +1,7 @@
 import type {
   AgentRunResponse,
   AlarmRecord,
+  AppRecipe,
   BackendState,
   DesktopWindow,
   MemoryEntry,
@@ -176,5 +177,13 @@ export class DashboardApiClient {
 
   deleteTodo(todoId: string): Promise<{ deleted: boolean }> {
     return this.request(`/api/skills/todos/${encodeURIComponent(todoId)}`, { method: 'DELETE' });
+  }
+
+  listRecipes(): Promise<{ recipes: AppRecipe[] }> {
+    return this.request('/api/skills/recipes');
+  }
+
+  deleteRecipe(recipeId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/skills/recipes/${encodeURIComponent(recipeId)}`, { method: 'DELETE' });
   }
 }

@@ -105,6 +105,17 @@ export interface DesktopWindow {
   title: string;
 }
 
+export interface AppRecipe {
+  recipe_id: string;
+  app_name: string;
+  goal_pattern: string;
+  steps: string[];
+  success_count: number;
+  failure_count: number;
+  last_error: string;
+  updated_at: string;
+}
+
 export interface AgentStepRecord {
   step_index: number;
   thought: string;

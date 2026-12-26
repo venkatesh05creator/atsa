@@ -50,6 +50,7 @@ from ..protocol.models import (
 from ..protocol.state_machine import TaskState, TaskStateMachine
 from ..protocol.validator import ProtocolValidator
 from ..skills.dispatcher import MultiTaskDispatcher
+from ..skills.recipes import AppRecipeStore
 from ..skills.store import TaskSkillsStore
 from .auth import SessionAuthManager
 
@@ -147,6 +148,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     audit = AuditLogger()
     memory = MemoryEngine(":memory:")
     skills_store = TaskSkillsStore(":memory:")
+    recipes_store = AppRecipeStore(":memory:")
     skills_dispatcher = MultiTaskDispatcher(skills_store)
 
     app.state.auth = auth
@@ -154,6 +156,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     app.state.policy = policy
     app.state.memory = memory
     app.state.skills_store = skills_store
+    app.state.recipes_store = recipes_store
     app.state.skills_dispatcher = skills_dispatcher
     app.state.router = ModelRouter()
     provider_meta: list[dict[str, Any]] = []
@@ -811,6 +814,12 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         def _plan_next(step_idx: int, history: list[AgentStepRecord]):
             obs = _observe()
             past_exps = [r.content for r in memory.retrieve(query=body.goal.strip())[:4]]
+            best_rcp = app.state.recipes_store.find_best_recipe(
+                app_name=str(obs["process_name"]),
+                goal=body.goal.strip(),
+            )
+            if best_rcp is not None and best_rcp.steps:
+                past_exps.insert(0, f"Verified recipe for {best_rcp.app_name}: {' -> '.join(best_rcp.steps)}")
             sys_prompt = build_agent_system_prompt(
                 str(obs["window_title"]),
                 str(obs["process_name"]),
@@ -833,7 +842,36 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             act = proposed.action_type
             p = proposed.parameters
             try:
-                if act == "CLICK_COORDINATE":
+                if act == "CLICK_ELEMENT":
+                    # pyrefly: ignore[missing-import]
+                    from win_client.uia_actions import click_element_by_name
+
+                    target_name = str(p.get("element_name") or p.get("name") or "")
+                    res = click_element_by_name(
+                        target_name,
+                        input_ctrl=input_ctrl,
+                        emergency_stop=stop,
+                        screen_capture_authorized=app.state.screen_capture_authorized,
+                        input_authorized=True,
+                        execution_mode=mode_val,
+                    )
+                    obs = f"Clicked '{target_name}': {res.detail}"
+                elif act == "TYPE_INTO_ELEMENT":
+                    # pyrefly: ignore[missing-import]
+                    from win_client.uia_actions import type_into_element_by_name
+
+                    target_name = str(p.get("element_name") or p.get("name") or "")
+                    res = type_into_element_by_name(
+                        target_name,
+                        str(p.get("text", "")),
+                        input_ctrl=input_ctrl,
+                        emergency_stop=stop,
+                        screen_capture_authorized=app.state.screen_capture_authorized,
+                        input_authorized=True,
+                        execution_mode=mode_val,
+                    )
+                    obs = f"Typed into '{target_name}': {res.detail}"
+                elif act == "CLICK_COORDINATE":
                     res = input_ctrl.click_coordinate(
                         int(p.get("x", 0)),
                         int(p.get("y", 0)),
@@ -884,6 +922,20 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             sm.transition(TaskState.VERIFYING)
             summary = steps[-1].observation if steps else "No steps executed."
             sm.transition(TaskState.COMPLETED, verification_evidence=summary)
+            # Record structured app recipe for genuine experience-based learning
+            act_steps = [f"{s.action_type}:{s.parameters.get('element_name') or s.parameters.get('key') or ''}".rstrip(":") for s in steps if s.status == "completed"]
+            if act_steps:
+                app.state.recipes_store.record_success(
+                    app_name="desktop",
+                    goal_pattern=body.goal.strip()[:80],
+                    steps=act_steps,
+                )
+            elif steps and any(s.status in ("error", "denied") for s in steps):
+                app.state.recipes_store.record_failure(
+                    app_name="desktop",
+                    goal_pattern=body.goal.strip()[:80],
+                    error=steps[-1].observation,
+                )
         except Exception as exc:
             summary = f"Agent loop failed: {exc}"
             sm.transition(TaskState.FAILED, reason=summary)
@@ -1134,6 +1186,19 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     ) -> dict[str, bool]:
         _require_bearer(authorization)
         return {"deleted": app.state.skills_store.delete_todo(todo_id)}
+
+    @app.get("/api/skills/recipes")
+    async def list_recipes(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_bearer(authorization)
+        return {"recipes": [r.__dict__ for r in app.state.recipes_store.list_recipes()]}
+
+    @app.delete("/api/skills/recipes/{recipe_id}")
+    async def delete_recipe(
+        recipe_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        _require_bearer(authorization)
+        return {"deleted": app.state.recipes_store.delete_recipe(recipe_id)}
 
     @app.get("/api/memory")
     async def list_memory(authorization: str | None = Header(default=None)) -> dict[str, Any]:

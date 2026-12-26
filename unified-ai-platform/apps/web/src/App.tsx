@@ -4,6 +4,7 @@ import type {
   ActionReceipt,
   AgentStepRecord,
   AlarmRecord,
+  AppRecipe,
   BackendState,
   DesktopWindow,
   MemoryEntry,
@@ -73,7 +74,9 @@ export function App() {
   const [timers, setTimers] = useState<TimerRecord[]>([]);
   const [alarms, setAlarms] = useState<AlarmRecord[]>([]);
   const [todos, setTodos] = useState<TodoRecord[]>([]);
+  const [recipes, setRecipes] = useState<AppRecipe[]>([]);
   const [windowsList, setWindowsList] = useState<DesktopWindow[]>([]);
+  const [ttsEnabled, setTtsEnabled] = useState(false);
   const [newTodoTitle, setNewTodoTitle] = useState('');
   const [newTimerMin, setNewTimerMin] = useState('5');
   const [newTimerLabel, setNewTimerLabel] = useState('');
@@ -101,11 +104,33 @@ export function App() {
   const seenTaskIdsRef = useRef<Set<string>>(new Set());
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
+  const speakText = useCallback(
+    (text: string) => {
+      if (!ttsEnabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text.slice(0, 400));
+        utter.rate = 1.02;
+        window.speechSynthesis.speak(utter);
+      } catch {
+        // Ignore TTS playback errors
+      }
+    },
+    [ttsEnabled],
+  );
+
   const stopVoice = useCallback(() => {
     try {
       recognitionRef.current?.stop();
     } catch {
       // Ignore stop errors if recognition already ended
+    }
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // Ignore cancel errors
     }
     recognitionRef.current = null;
     setVoiceActive(false);
@@ -173,7 +198,7 @@ export function App() {
   const refresh = useCallback(async (token: string) => {
     try {
       const client = new DashboardApiClient(token);
-      const [st, mem, prov, tmrs, alms, tds, wins] = await Promise.all([
+      const [st, mem, prov, tmrs, alms, tds, wins, rcps] = await Promise.all([
         client.fetchState(),
         client.listMemory(),
         client.listProviders(),
@@ -181,6 +206,7 @@ export function App() {
         client.listAlarms(),
         client.listTodos(),
         client.listWindows(),
+        client.listRecipes(),
       ]);
       setState(st);
       if (typeof st.screen_capture_authorized === 'boolean') {
@@ -196,6 +222,7 @@ export function App() {
       setAlarms(alms.alarms);
       setTodos(tds.todos);
       setWindowsList(wins.windows);
+      setRecipes(rcps.recipes);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to connect to backend');
@@ -386,6 +413,7 @@ export function App() {
             timestamp: new Date().toISOString(),
           }),
         );
+        speakText(cleanAssistantText(res.summary));
       } else {
         const res = await client.submitTask(text);
         seenTaskIdsRef.current.add(res.task_id);
@@ -404,6 +432,7 @@ export function App() {
             timestamp: new Date().toISOString(),
           }),
         );
+        speakText(cleanAssistantText(res.summary));
       }
       setError(null);
       await refresh(activeToken);
@@ -465,13 +494,12 @@ export function App() {
         {activeToken && (
           <div className="flex items-center gap-2">
             <span
-              className={`px-2 py-1 rounded text-[11px] font-medium ${
-                connStatus === 'connected'
+              className={`px-2 py-1 rounded text-[11px] font-medium ${connStatus === 'connected'
                   ? 'bg-emerald-900/60 text-emerald-300 border border-emerald-700'
                   : connStatus === 'connecting'
                     ? 'bg-amber-900/60 text-amber-300 border border-amber-700'
                     : 'bg-slate-800 text-slate-400 border border-slate-700'
-              }`}
+                }`}
             >
               WS: {connStatus}
             </span>
@@ -486,11 +514,10 @@ export function App() {
                   await refresh(activeToken);
                 }
               }}
-              className={`px-2.5 py-1.5 rounded text-xs font-semibold border ${
-                state?.execution_mode === 'live'
+              className={`px-2.5 py-1.5 rounded text-xs font-semibold border ${state?.execution_mode === 'live'
                   ? 'bg-amber-600 border-amber-400 text-white'
                   : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
-              }`}
+                }`}
             >
               {state?.execution_mode === 'live' ? 'MODE: LIVE' : 'MODE: DRY RUN'}
             </button>
@@ -540,9 +567,8 @@ export function App() {
                 key={t}
                 type="button"
                 onClick={() => setTab(t)}
-                className={`px-3 py-2 rounded text-left text-xs font-medium capitalize whitespace-nowrap flex items-center justify-between ${
-                  tab === t ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-900'
-                }`}
+                className={`px-3 py-2 rounded text-left text-xs font-medium capitalize whitespace-nowrap flex items-center justify-between ${tab === t ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-900'
+                  }`}
               >
                 <span>{t}</span>
                 {t === 'approvals' && pendingCount > 0 && (
@@ -581,9 +607,8 @@ export function App() {
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
                         <span
-                          className={`inline-block h-2 w-2 rounded-full ${
-                            screenAuthorized ? 'bg-emerald-400' : 'bg-slate-600'
-                          }`}
+                          className={`inline-block h-2 w-2 rounded-full ${screenAuthorized ? 'bg-emerald-400' : 'bg-slate-600'
+                            }`}
                         />
                         <span className="text-xs font-semibold">
                           {screenAuthorized ? 'Screen Sharing: ON' : 'Screen Sharing: OFF'}
@@ -607,11 +632,10 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => void handleToggleScreen()}
-                      className={`px-3 py-1.5 rounded text-xs font-medium ${
-                        screenAuthorized
+                      className={`px-3 py-1.5 rounded text-xs font-medium ${screenAuthorized
                           ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
                           : 'bg-indigo-600 hover:bg-indigo-500 text-white'
-                      }`}
+                        }`}
                     >
                       {screenAuthorized ? 'Stop Sharing' : 'Share Screen: ON'}
                     </button>
@@ -619,9 +643,8 @@ export function App() {
                       type="button"
                       disabled={!screenAuthorized}
                       onClick={() => setLiveFeed((v) => !v)}
-                      className={`px-2.5 py-1.5 rounded text-xs font-medium disabled:opacity-40 ${
-                        liveFeed ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
-                      }`}
+                      className={`px-2.5 py-1.5 rounded text-xs font-medium disabled:opacity-40 ${liveFeed ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                        }`}
                     >
                       {liveFeed ? 'Live: ON' : 'Live Feed'}
                     </button>
@@ -645,28 +668,35 @@ export function App() {
                           <button
                             type="button"
                             onClick={() => setComposerMode('chat')}
-                            className={`px-2 py-0.5 rounded font-medium ${
-                              composerMode === 'chat' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
-                            }`}
+                            className={`px-2 py-0.5 rounded font-medium ${composerMode === 'chat' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                              }`}
                           >
                             Chat
                           </button>
                           <button
                             type="button"
                             onClick={() => setComposerMode('agent')}
-                            className={`px-2 py-0.5 rounded font-medium ${
-                              composerMode === 'agent' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'
-                            }`}
+                            className={`px-2 py-0.5 rounded font-medium ${composerMode === 'agent' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                              }`}
                           >
                             Agent
                           </button>
                         </div>
                         <button
                           type="button"
-                          onClick={toggleVoice}
+                          onClick={() => setTtsEnabled((v) => !v)}
                           className={`px-2.5 py-1 rounded text-[11px] font-medium ${
-                            voiceActive ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+                            ttsEnabled ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'
                           }`}
+                          title="Speak ASTA replies aloud"
+                        >
+                          {ttsEnabled ? 'Voice Reply: ON' : 'Voice Reply: OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={toggleVoice}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${voiceActive ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+                            }`}
                         >
                           {voiceActive ? 'Listening (Stop)' : 'Voice Input'}
                         </button>
@@ -684,13 +714,12 @@ export function App() {
                         chat.map((entry) => (
                           <div
                             key={entry.id}
-                            className={`rounded px-3 py-2 ${
-                              entry.role === 'user'
+                            className={`rounded px-3 py-2 ${entry.role === 'user'
                                 ? 'bg-indigo-950/70 border border-indigo-800/60 text-indigo-100'
                                 : entry.role === 'system'
                                   ? 'bg-red-950/60 border border-red-800/60 text-red-200'
                                   : 'bg-slate-900 border border-slate-800 text-slate-100'
-                            }`}
+                              }`}
                           >
                             <div className="flex flex-wrap justify-between items-center gap-1 text-[10px] text-slate-400 mb-1">
                               <div className="flex items-center gap-1.5">
@@ -714,11 +743,10 @@ export function App() {
                                 {entry.receipts.map((r, ri) => (
                                   <span
                                     key={ri}
-                                    className={`rounded px-1.5 py-0.5 text-[10px] border ${
-                                      r.status === 'rejected'
+                                    className={`rounded px-1.5 py-0.5 text-[10px] border ${r.status === 'rejected'
                                         ? 'bg-red-950/60 border-red-800 text-red-300'
                                         : 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
-                                    }`}
+                                      }`}
                                   >
                                     {r.kind}: {r.status}
                                   </span>
@@ -770,11 +798,10 @@ export function App() {
                       <button
                         type="submit"
                         disabled={isSending}
-                        className={`px-4 py-1.5 rounded text-xs font-medium disabled:opacity-50 ${
-                          composerMode === 'agent'
+                        className={`px-4 py-1.5 rounded text-xs font-medium disabled:opacity-50 ${composerMode === 'agent'
                             ? 'bg-amber-600 hover:bg-amber-500 text-white'
                             : 'bg-indigo-600 hover:bg-indigo-500 text-white'
-                        }`}
+                          }`}
                       >
                         {isSending ? 'Working...' : composerMode === 'agent' ? 'Run' : 'Send'}
                       </button>
@@ -995,6 +1022,43 @@ export function App() {
                     )}
                   </div>
                 </section>
+
+                <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-3 lg:col-span-3">
+                  <h2 className="text-sm font-semibold">Learned App Recipes ({recipes.length})</h2>
+                  {recipes.length ? (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+                      {recipes.map((r) => (
+                        <div key={r.recipe_id} className="rounded bg-slate-950 border border-slate-800 p-3 space-y-1">
+                          <div className="flex justify-between items-center gap-2">
+                            <span className="font-semibold truncate">{r.app_name} · {r.goal_pattern}</span>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await new DashboardApiClient(activeToken).deleteRecipe(r.recipe_id);
+                                await refresh(activeToken);
+                              }}
+                              className="text-red-400 hover:underline shrink-0"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-slate-400">
+                            <span className="text-emerald-400">{r.success_count} ok</span> ·{' '}
+                            <span className="text-red-400">{r.failure_count} fail</span>
+                          </p>
+                          {r.steps.length > 0 && (
+                            <p className="text-[11px] font-mono text-indigo-300 truncate">{r.steps.join(' -> ')}</p>
+                          )}
+                          {r.last_error && <p className="text-[10px] text-amber-300 truncate">Last error: {r.last_error}</p>}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-400">
+                      No learned recipes yet. Successful multi-step agent runs are recorded here so ASTA reuses what works.
+                    </p>
+                  )}
+                </section>
               </div>
             )}
 
@@ -1017,9 +1081,8 @@ export function App() {
                           setError(err instanceof Error ? err.message : 'Permission update failed');
                         }
                       }}
-                      className={`px-3 py-1.5 rounded text-xs font-medium ${
-                        screenAuthorized ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
-                      }`}
+                      className={`px-3 py-1.5 rounded text-xs font-medium ${screenAuthorized ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+                        }`}
                     >
                       {screenAuthorized ? 'Screen Capture: ON' : 'Screen Capture: OFF'}
                     </button>
@@ -1027,9 +1090,8 @@ export function App() {
                       type="button"
                       disabled={!screenAuthorized}
                       onClick={() => setLiveFeed((v) => !v)}
-                      className={`px-3 py-1.5 rounded text-xs font-medium disabled:opacity-40 ${
-                        liveFeed ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
-                      }`}
+                      className={`px-3 py-1.5 rounded text-xs font-medium disabled:opacity-40 ${liveFeed ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                        }`}
                     >
                       {liveFeed ? 'Live Feed: ON (Stop)' : 'Live Feed: OFF'}
                     </button>
