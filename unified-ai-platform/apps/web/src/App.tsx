@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { DashboardApiClient } from './api/client';
 import type {
+  ActionReceipt,
   AgentStepRecord,
+  AlarmRecord,
   BackendState,
+  DesktopWindow,
   MemoryEntry,
   ProviderInfo,
   ScreenPreview,
+  TimerRecord,
+  TodoRecord,
 } from './types/api';
 
-type Tab = 'overview' | 'screen' | 'approvals' | 'providers' | 'devices' | 'memory' | 'security';
+type Tab = 'overview' | 'tasks' | 'screen' | 'approvals' | 'providers' | 'devices' | 'memory' | 'security';
 type ConnStatus = 'disconnected' | 'connecting' | 'connected';
 type ComposerMode = 'chat' | 'agent';
 
@@ -21,12 +26,40 @@ interface ChatEntry {
   providerBadge?: string;
   screenShared?: boolean;
   steps?: AgentStepRecord[];
+  receipts?: ActionReceipt[];
   timestamp: string;
 }
 
 function cleanAssistantText(text: string): string {
   // Strip any legacy "[provider/model] " prefix so replies always read naturally
   return text.replace(/^\[[^/\]]+\/[^\]]+\]\s*/, '');
+}
+
+function upsertChatByTaskId(prev: ChatEntry[], next: ChatEntry): ChatEntry[] {
+  if (!next.taskId) return [...prev, next];
+  const idx = prev.findIndex((m) => m.taskId === next.taskId);
+  if (idx === -1) return [...prev, next];
+  const existing = prev[idx];
+  const merged: ChatEntry = {
+    ...existing,
+    ...next,
+    id: existing.id,
+    providerBadge: next.providerBadge ?? existing.providerBadge,
+    screenShared: next.screenShared ?? existing.screenShared,
+    steps: next.steps ?? existing.steps,
+    receipts: next.receipts ?? existing.receipts,
+  };
+  const copy = prev.slice();
+  copy[idx] = merged;
+  return copy;
+}
+
+function formatRemaining(endsAtIso: string, nowMs: number): string {
+  const diff = Math.max(0, Math.floor((new Date(endsAtIso).getTime() - nowMs) / 1000));
+  if (diff === 0) return 'Done!';
+  const m = Math.floor(diff / 60);
+  const s = diff % 60;
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m ${s}s` : m > 0 ? `${m}m ${s}s` : `${s}s`;
 }
 
 export function App() {
@@ -37,6 +70,16 @@ export function App() {
   const [state, setState] = useState<BackendState | null>(null);
   const [memory, setMemory] = useState<MemoryEntry[]>([]);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [timers, setTimers] = useState<TimerRecord[]>([]);
+  const [alarms, setAlarms] = useState<AlarmRecord[]>([]);
+  const [todos, setTodos] = useState<TodoRecord[]>([]);
+  const [windowsList, setWindowsList] = useState<DesktopWindow[]>([]);
+  const [newTodoTitle, setNewTodoTitle] = useState('');
+  const [newTimerMin, setNewTimerMin] = useState('5');
+  const [newTimerLabel, setNewTimerLabel] = useState('');
+  const [newAlarmTime, setNewAlarmTime] = useState('07:30');
+  const [newAlarmLabel, setNewAlarmLabel] = useState('');
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [provKind, setProvKind] = useState<'gemini' | 'openai_compatible'>('gemini');
   const [provId, setProvId] = useState('gemini-free');
   const [provModel, setProvModel] = useState('gemini-2.0-flash');
@@ -130,10 +173,14 @@ export function App() {
   const refresh = useCallback(async (token: string) => {
     try {
       const client = new DashboardApiClient(token);
-      const [st, mem, prov] = await Promise.all([
+      const [st, mem, prov, tmrs, alms, tds, wins] = await Promise.all([
         client.fetchState(),
         client.listMemory(),
         client.listProviders(),
+        client.listTimers(),
+        client.listAlarms(),
+        client.listTodos(),
+        client.listWindows(),
       ]);
       setState(st);
       if (typeof st.screen_capture_authorized === 'boolean') {
@@ -145,6 +192,10 @@ export function App() {
       }
       setMemory(mem.entries);
       setProviders(prov.providers);
+      setTimers(tmrs.timers);
+      setAlarms(alms.alarms);
+      setTodos(tds.todos);
+      setWindowsList(wins.windows);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to connect to backend');
@@ -178,6 +229,11 @@ export function App() {
   useEffect(() => {
     void connectLocal();
   }, [connectLocal]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     if (!activeToken) {
@@ -222,24 +278,19 @@ export function App() {
         }
         if (msg.message_type === 'TASK_STATE_UPDATE' && msg.payload) {
           const tid = msg.payload?.task_id;
-          if (tid && seenTaskIdsRef.current.has(tid)) {
-            void refresh(activeToken);
-            return;
-          }
-          if (tid) seenTaskIdsRef.current.add(tid);
           const rawText =
             msg.payload?.reason || `Task ${tid ?? ''} -> ${msg.payload?.state ?? ''}`;
-          setChat((prev) => [
-            ...prev,
-            {
+          setChat((prev) =>
+            upsertChatByTaskId(prev, {
               id: crypto.randomUUID(),
               taskId: tid,
               role: 'assistant',
               text: cleanAssistantText(rawText),
               state: msg.payload?.state,
               timestamp: msg.timestamp,
-            },
-          ]);
+            }),
+          );
+          if (tid) seenTaskIdsRef.current.add(tid);
           void refresh(activeToken);
         }
       } catch {
@@ -322,9 +373,8 @@ export function App() {
       if (composerMode === 'agent') {
         const res = await client.runAgent(text, 5, screenAuthorized);
         seenTaskIdsRef.current.add(res.task_id);
-        setChat((prev) => [
-          ...prev,
-          {
+        setChat((prev) =>
+          upsertChatByTaskId(prev, {
             id: crypto.randomUUID(),
             taskId: res.task_id,
             role: 'assistant',
@@ -334,16 +384,15 @@ export function App() {
             screenShared: screenAuthorized,
             steps: res.steps,
             timestamp: new Date().toISOString(),
-          },
-        ]);
+          }),
+        );
       } else {
         const res = await client.submitTask(text);
         seenTaskIdsRef.current.add(res.task_id);
         const badge =
           res.provider_id && res.model_id ? `${res.provider_id} · ${res.model_id}` : undefined;
-        setChat((prev) => [
-          ...prev,
-          {
+        setChat((prev) =>
+          upsertChatByTaskId(prev, {
             id: crypto.randomUUID(),
             taskId: res.task_id,
             role: 'assistant',
@@ -351,9 +400,10 @@ export function App() {
             state: res.state,
             providerBadge: badge,
             screenShared: res.screen_shared,
+            receipts: res.receipts,
             timestamp: new Date().toISOString(),
-          },
-        ]);
+          }),
+        );
       }
       setError(null);
       await refresh(activeToken);
@@ -485,7 +535,7 @@ export function App() {
       ) : (
         <div className="flex-1 flex flex-col md:flex-row">
           <nav className="border-b md:border-b-0 md:border-r border-slate-800 p-2 md:w-52 flex md:flex-col gap-1 overflow-x-auto">
-            {(['overview', 'screen', 'approvals', 'providers', 'devices', 'memory', 'security'] as Tab[]).map((t) => (
+            {(['overview', 'tasks', 'screen', 'approvals', 'providers', 'devices', 'memory', 'security'] as Tab[]).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -659,6 +709,22 @@ export function App() {
                               {entry.state && <span className="font-mono text-indigo-300">{entry.state}</span>}
                             </div>
                             <p className="whitespace-pre-wrap leading-relaxed">{entry.text}</p>
+                            {entry.receipts && entry.receipts.length > 0 && (
+                              <div className="mt-2 flex flex-wrap gap-1.5 border-t border-slate-800 pt-2">
+                                {entry.receipts.map((r, ri) => (
+                                  <span
+                                    key={ri}
+                                    className={`rounded px-1.5 py-0.5 text-[10px] border ${
+                                      r.status === 'rejected'
+                                        ? 'bg-red-950/60 border-red-800 text-red-300'
+                                        : 'bg-emerald-950/60 border-emerald-800 text-emerald-300'
+                                    }`}
+                                  >
+                                    {r.kind}: {r.status}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
                             {entry.steps && entry.steps.length > 0 && (
                               <ol className="mt-2 space-y-1 border-t border-slate-800 pt-2 text-[11px]">
                                 {entry.steps.map((s) => (
@@ -737,6 +803,198 @@ export function App() {
                     )}
                   </section>
                 </div>
+              </div>
+            )}
+
+            {tab === 'tasks' && (
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-3">
+                  <h2 className="text-sm font-semibold">Timers ({timers.length})</h2>
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const mins = Math.max(1, Number(newTimerMin) || 5);
+                      await new DashboardApiClient(activeToken).createTimer(
+                        newTimerLabel.trim() || `${mins}m timer`,
+                        mins * 60,
+                      );
+                      setNewTimerLabel('');
+                      await refresh(activeToken);
+                    }}
+                    className="flex gap-2 text-xs"
+                  >
+                    <input
+                      value={newTimerLabel}
+                      onChange={(e) => setNewTimerLabel(e.target.value)}
+                      placeholder="Label (e.g. Tea)"
+                      className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={1440}
+                      value={newTimerMin}
+                      onChange={(e) => setNewTimerMin(e.target.value)}
+                      className="w-16 rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                    />
+                    <button type="submit" className="px-3 py-1.5 rounded bg-indigo-600 text-white font-medium">
+                      Start
+                    </button>
+                  </form>
+                  <div className="space-y-1.5 text-xs">
+                    {timers.length ? (
+                      timers.map((tm) => (
+                        <div key={tm.timer_id} className="flex justify-between items-center rounded bg-slate-950 border border-slate-800 px-3 py-2">
+                          <div>
+                            <p className="font-medium">{tm.label}</p>
+                            <p className="text-[11px] font-mono text-amber-300">
+                              {tm.status === 'running' ? formatRemaining(tm.ends_at, nowMs) : tm.status}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await new DashboardApiClient(activeToken).deleteTimer(tm.timer_id);
+                              await refresh(activeToken);
+                            }}
+                            className="text-red-400 hover:underline"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-slate-400">Try: &quot;set a 5 minute timer for tea&quot;.</p>
+                    )}
+                  </div>
+                </section>
+
+                <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-3">
+                  <h2 className="text-sm font-semibold">Alarms ({alarms.length})</h2>
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!newAlarmTime) return;
+                      await new DashboardApiClient(activeToken).createAlarm(
+                        newAlarmLabel.trim() || `Alarm ${newAlarmTime}`,
+                        newAlarmTime,
+                        'daily',
+                      );
+                      setNewAlarmLabel('');
+                      await refresh(activeToken);
+                    }}
+                    className="flex gap-2 text-xs"
+                  >
+                    <input
+                      type="time"
+                      value={newAlarmTime}
+                      onChange={(e) => setNewAlarmTime(e.target.value)}
+                      className="rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                    />
+                    <input
+                      value={newAlarmLabel}
+                      onChange={(e) => setNewAlarmLabel(e.target.value)}
+                      placeholder="Label"
+                      className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                    />
+                    <button type="submit" className="px-3 py-1.5 rounded bg-indigo-600 text-white font-medium">
+                      Add
+                    </button>
+                  </form>
+                  <div className="space-y-1.5 text-xs">
+                    {alarms.length ? (
+                      alarms.map((a) => (
+                        <div key={a.alarm_id} className="flex justify-between items-center rounded bg-slate-950 border border-slate-800 px-3 py-2">
+                          <div>
+                            <p className="font-mono font-semibold">{a.time_hhmm} · {a.label}</p>
+                            <p className="text-[10px] text-slate-400">{a.recurrence}</p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await new DashboardApiClient(activeToken).toggleAlarm(a.alarm_id, !a.enabled);
+                                await refresh(activeToken);
+                              }}
+                              className={a.enabled ? 'text-emerald-400' : 'text-slate-500'}
+                            >
+                              {a.enabled ? 'ON' : 'OFF'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await new DashboardApiClient(activeToken).deleteAlarm(a.alarm_id);
+                                await refresh(activeToken);
+                              }}
+                              className="text-red-400 hover:underline"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-slate-400">Try: &quot;set an alarm for 7:30 am&quot;.</p>
+                    )}
+                  </div>
+                </section>
+
+                <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-3">
+                  <h2 className="text-sm font-semibold">Daily Tasks ({todos.length})</h2>
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!newTodoTitle.trim()) return;
+                      await new DashboardApiClient(activeToken).createTodo(newTodoTitle.trim());
+                      setNewTodoTitle('');
+                      await refresh(activeToken);
+                    }}
+                    className="flex gap-2 text-xs"
+                  >
+                    <input
+                      value={newTodoTitle}
+                      onChange={(e) => setNewTodoTitle(e.target.value)}
+                      placeholder="Add a daily task..."
+                      className="flex-1 rounded border border-slate-700 bg-slate-950 px-2 py-1.5"
+                    />
+                    <button type="submit" className="px-3 py-1.5 rounded bg-indigo-600 text-white font-medium">
+                      Add
+                    </button>
+                  </form>
+                  <div className="space-y-1.5 text-xs">
+                    {todos.length ? (
+                      todos.map((td) => (
+                        <div key={td.todo_id} className="flex justify-between items-center rounded bg-slate-950 border border-slate-800 px-3 py-2 gap-2">
+                          <label className="flex items-center gap-2 min-w-0 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={td.completed}
+                              onChange={async () => {
+                                await new DashboardApiClient(activeToken).toggleTodo(td.todo_id, !td.completed);
+                                await refresh(activeToken);
+                              }}
+                            />
+                            <span className={td.completed ? 'line-through text-slate-500 truncate' : 'truncate'}>
+                              {td.title}
+                            </span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await new DashboardApiClient(activeToken).deleteTodo(td.todo_id);
+                              await refresh(activeToken);
+                            }}
+                            className="text-red-400 hover:underline shrink-0"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-slate-400">Try: &quot;add finish report to daily tasks&quot;.</p>
+                    )}
+                  </div>
+                </section>
               </div>
             )}
 
@@ -826,6 +1084,20 @@ export function App() {
                       alt="Authorized screen preview"
                       className="w-full rounded border border-slate-800 max-h-[480px] object-contain bg-black"
                     />
+                    {windowsList.length > 0 && (
+                      <div className="rounded bg-slate-950 border border-slate-800 p-3 space-y-1.5">
+                        <h3 className="text-xs font-semibold text-slate-300">
+                          Visible Open Windows ({windowsList.length})
+                        </h3>
+                        <ul className="max-h-36 overflow-y-auto space-y-1 text-[11px] text-slate-400">
+                          {windowsList.map((w) => (
+                            <li key={w.hwnd} className="truncate">
+                              • {w.title}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <p className="text-xs text-slate-400">

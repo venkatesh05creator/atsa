@@ -57,6 +57,12 @@ export interface ProviderInfo {
   exhausted: boolean;
 }
 
+export interface ActionReceipt {
+  kind: string;
+  status: string;
+  detail: string;
+}
+
 export interface TaskSubmitResponse {
   task_id: string;
   state: string;
@@ -65,6 +71,38 @@ export interface TaskSubmitResponse {
   model_id?: string | null;
   screen_shared?: boolean;
   active_window?: string;
+  receipts?: ActionReceipt[];
+}
+
+export interface TimerRecord {
+  timer_id: string;
+  label: string;
+  duration_seconds: number;
+  ends_at: string;
+  status: string;
+  created_at: string;
+}
+
+export interface AlarmRecord {
+  alarm_id: string;
+  label: string;
+  time_hhmm: string;
+  recurrence: string;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface TodoRecord {
+  todo_id: string;
+  title: string;
+  priority: string;
+  completed: boolean;
+  created_at: string;
+}
+
+export interface DesktopWindow {
+  hwnd: number;
+  title: string;
 }
 
 export interface AgentStepRecord {

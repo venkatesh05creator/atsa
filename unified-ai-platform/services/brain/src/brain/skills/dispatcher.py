@@ -1,0 +1,283 @@
+"""Safe multi-command dispatcher for timers, alarms, daily tasks, websites, and allowlisted apps."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import webbrowser
+from dataclasses import dataclass
+from typing import Callable
+from urllib.parse import urlparse
+
+from .store import TaskSkillsStore
+
+KNOWN_WEBSITES: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "github": "https://github.com",
+    "gmail": "https://mail.google.com",
+    "mail": "https://mail.google.com",
+    "chatgpt": "https://chatgpt.com",
+    "openai": "https://openai.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "stackoverflow": "https://stackoverflow.com",
+    "stack overflow": "https://stackoverflow.com",
+    "linkedin": "https://www.linkedin.com",
+    "reddit": "https://www.reddit.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "calendar": "https://calendar.google.com",
+    "google calendar": "https://calendar.google.com",
+    "maps": "https://maps.google.com",
+    "google maps": "https://maps.google.com",
+    "drive": "https://drive.google.com",
+    "google drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "notion": "https://www.notion.so",
+    "openrouter": "https://openrouter.ai",
+}
+
+ALLOWED_APPS: dict[str, list[str]] = {
+    "notepad": ["notepad.exe"],
+    "calculator": ["calc.exe"],
+    "calc": ["calc.exe"],
+    "paint": ["mspaint.exe"],
+    "mspaint": ["mspaint.exe"],
+    "explorer": ["explorer.exe"],
+    "file explorer": ["explorer.exe"],
+    "files": ["explorer.exe"],
+    "settings": ["cmd.exe", "/c", "start", "ms-settings:"],
+    "vscode": ["cmd.exe", "/c", "code"],
+    "vs code": ["cmd.exe", "/c", "code"],
+    "code": ["cmd.exe", "/c", "code"],
+}
+
+
+@dataclass(frozen=True)
+class ActionReceipt:
+    kind: str  # "timer" | "alarm" | "todo" | "open_url" | "open_app" | "rejected"
+    status: str  # "completed" | "rejected" | "error"
+    detail: str
+
+
+def is_safe_http_url(url: str) -> bool:
+    """Allow strictly http:// and https:// URLs (blocks file://, javascript:, data:, etc.)."""
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _format_duration(seconds: int) -> str:
+    if seconds % 3600 == 0:
+        h = seconds // 3600
+        return f"{h}h"
+    if seconds % 60 == 0:
+        m = seconds // 60
+        return f"{m}m"
+    m, s = divmod(seconds, 60)
+    return f"{m}m {s}s" if m else f"{s}s"
+
+
+def _parse_time_hhmm(text: str) -> str | None:
+    m = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", text.lower())
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2) or 0)
+    meridiem = m.group(3)
+    if minute > 59:
+        return None
+    if meridiem == "pm" and hour < 12:
+        hour += 12
+    elif meridiem == "am" and hour == 12:
+        hour = 0
+    if not (0 <= hour <= 23):
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _split_chained_commands(prompt: str) -> list[str]:
+    """Split natural multi-command sentences into individual clauses."""
+    parts = re.split(
+        r"\s*(?:;|\n|,?\s+\band\s+then\b|,?\s+\bthen\b|,?\s+\band\b|,)\s*",
+        prompt.strip(),
+        flags=re.IGNORECASE,
+    )
+    return [p.strip() for p in parts if p.strip()]
+
+
+class MultiTaskDispatcher:
+    """Parses and executes single or chained safe built-in assistant commands."""
+
+    def __init__(
+        self,
+        store: TaskSkillsStore,
+        *,
+        url_opener: Callable[[str], object] | None = None,
+        app_launcher: Callable[[list[str]], object] | None = None,
+    ) -> None:
+        self._store = store
+        self._open_url = url_opener or webbrowser.open
+        self._launch_app = app_launcher or (lambda argv: subprocess.Popen(argv, close_fds=True))
+
+    def try_dispatch(self, prompt: str) -> tuple[bool, list[ActionReceipt], str]:
+        """Attempt to execute one or more safe built-in commands from prompt.
+
+        Returns (handled, receipts, humanized_summary).
+        """
+        clauses = _split_chained_commands(prompt)
+        receipts: list[ActionReceipt] = []
+        for clause in clauses:
+            r = self._dispatch_single(clause)
+            if r is not None:
+                receipts.append(r)
+
+        if not receipts:
+            return False, [], ""
+
+        lines = [f"- {r.detail}" for r in receipts]
+        if len(receipts) == 1:
+            summary = receipts[0].detail
+        else:
+            summary = f"Done! I handled {len(receipts)} tasks:\n" + "\n".join(lines)
+        return True, receipts, summary
+
+    def _dispatch_single(self, clause: str) -> ActionReceipt | None:
+        low = clause.lower().strip()
+
+        # 1. Timers
+        if "cancel" in low and "timer" in low:
+            n = self._store.cancel_running_timers()
+            return ActionReceipt("timer", "completed", f"Cancelled {n} running timer(s).")
+
+        if ("timer" in low) and any(w in low for w in ("set", "start", "create", "add")):
+            m = re.search(
+                r"(\d+)\s*(hour|hours|hr|hrs|minute|minutes|min|mins|second|seconds|sec|secs)\b",
+                low,
+            )
+            if m:
+                val = int(m.group(1))
+                unit = m.group(2)
+                if unit.startswith(("hour", "hr")):
+                    secs = val * 3600
+                elif unit.startswith(("min",)):
+                    secs = val * 60
+                else:
+                    secs = val
+                lbl_m = re.search(r"\bfor\s+(.+)$", clause, flags=re.IGNORECASE)
+                label = lbl_m.group(1).strip(" .") if lbl_m else f"{_format_duration(secs)} timer"
+                rec = self._store.create_timer(label=label, duration_seconds=secs)
+                return ActionReceipt(
+                    "timer",
+                    "completed",
+                    f"Started a {_format_duration(rec.duration_seconds)} timer for '{rec.label}'.",
+                )
+
+        if any(p in low for p in ("show timer", "list timer", "my timer")):
+            timers = [t for t in self._store.list_timers() if t.status == "running"]
+            if not timers:
+                return ActionReceipt("timer", "completed", "You have no running timers right now.")
+            desc = ", ".join(f"{t.label} ({_format_duration(t.duration_seconds)})" for t in timers)
+            return ActionReceipt("timer", "completed", f"Running timers: {desc}.")
+
+        # 2. Alarms
+        if ("alarm" in low) and any(w in low for w in ("set", "create", "add", "wake")):
+            hhmm = _parse_time_hhmm(low)
+            if hhmm:
+                recurrence = "daily" if "daily" in low or "every day" in low else "once"
+                lbl_m = re.search(r"\b(?:for|called|named)\s+(.+)$", clause, flags=re.IGNORECASE)
+                label = lbl_m.group(1).strip(" .") if lbl_m else f"Alarm {hhmm}"
+                rec = self._store.create_alarm(label=label, time_hhmm=hhmm, recurrence=recurrence)
+                return ActionReceipt(
+                    "alarm",
+                    "completed",
+                    f"Set a {rec.recurrence} alarm for {rec.time_hhmm} ('{rec.label}').",
+                )
+
+        if any(p in low for p in ("show alarm", "list alarm", "my alarm")):
+            alarms = self._store.list_alarms()
+            if not alarms:
+                return ActionReceipt("alarm", "completed", "You have no alarms set.")
+            desc = ", ".join(f"{a.time_hhmm} ({a.label}, {a.recurrence})" for a in alarms)
+            return ActionReceipt("alarm", "completed", f"Alarms: {desc}.")
+
+        # 3. Daily Tasks / To-Do
+        done_m = re.search(
+            r"^(?:mark|complete|finish|check off)\s+(.+?)(?:\s+as\s+done|\s+done|\s+complete)?$",
+            clause.strip(),
+            flags=re.IGNORECASE,
+        )
+        if done_m and ("task" in low or "todo" in low or "done" in low or low.startswith(("mark ", "complete "))):
+            target = re.sub(r"\b(?:from|in|my)\s+(?:daily\s+)?(?:tasks?|todos?)\b", "", done_m.group(1), flags=re.IGNORECASE).strip(" .")
+            updated = self._store.complete_todo_by_query(target)
+            if updated:
+                return ActionReceipt("todo", "completed", f"Marked daily task '{updated.title}' as done.")
+            return ActionReceipt("todo", "completed", f"Couldn't find an open task matching '{target}'.")
+
+        add_m = re.search(
+            r"^(?:add|remind me to|create task|todo:?)\s+(.+?)(?:\s+(?:to|in)\s+(?:my\s+)?(?:daily\s+)?(?:tasks?|to-?do(?:\s+list)?))?$",
+            clause.strip(),
+            flags=re.IGNORECASE,
+        )
+        if add_m and (
+            "daily task" in low
+            or "to-do" in low
+            or "todo" in low
+            or "my task" in low
+            or low.startswith(("add task", "create task", "remind me to "))
+        ):
+            raw_title = add_m.group(1).strip(" .")
+            raw_title = re.sub(r"^(?:task\s+|a\s+task\s+)", "", raw_title, flags=re.IGNORECASE).strip()
+            if raw_title:
+                rec = self._store.create_todo(title=raw_title)
+                return ActionReceipt("todo", "completed", f"Added '{rec.title}' to your daily tasks.")
+
+        if any(p in low for p in ("show my task", "list task", "my daily task", "show todo", "list todo")):
+            todos = [t for t in self._store.list_todos() if not t.completed]
+            if not todos:
+                return ActionReceipt("todo", "completed", "Your daily task list is clear!")
+            desc = ", ".join(t.title for t in todos[:10])
+            return ActionReceipt("todo", "completed", f"Open daily tasks ({len(todos)}): {desc}.")
+
+        # 4. Open website / URL or allowlisted app
+        open_m = re.search(r"^(?:open|launch|go to|visit)\s+(.+)$", clause.strip(), flags=re.IGNORECASE)
+        if open_m:
+            target = open_m.group(1).strip(" .")
+            t_low = target.lower()
+
+            # Block dangerous URI schemes explicitly
+            if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", target) or t_low.startswith(("javascript:", "data:", "file:")):
+                if is_safe_http_url(target):
+                    self._open_url(target)
+                    return ActionReceipt("open_url", "completed", f"Opened {target}.")
+                return ActionReceipt(
+                    "rejected",
+                    "rejected",
+                    f"Blocked unsafe URL scheme in '{target}'. Only http/https links are allowed.",
+                )
+
+            if t_low in KNOWN_WEBSITES:
+                url = KNOWN_WEBSITES[t_low]
+                self._open_url(url)
+                return ActionReceipt("open_url", "completed", f"Opened {target} ({url}).")
+
+            # Bare domain like "example.com" or "docs.python.org"
+            if re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:/[^\s]*)?$", target):
+                url = f"https://{target}"
+                if is_safe_http_url(url):
+                    self._open_url(url)
+                    return ActionReceipt("open_url", "completed", f"Opened {url}.")
+
+            if t_low in ALLOWED_APPS:
+                argv = ALLOWED_APPS[t_low]
+                self._launch_app(argv)
+                return ActionReceipt("open_app", "completed", f"Launched {target}.")
+
+            return ActionReceipt(
+                "rejected",
+                "rejected",
+                f"'{target}' isn't in the safe app allowlist or a recognized website URL.",
+            )
+
+        return None

@@ -1,10 +1,14 @@
 import type {
   AgentRunResponse,
+  AlarmRecord,
   BackendState,
+  DesktopWindow,
   MemoryEntry,
   ProviderInfo,
   ScreenPreview,
   TaskSubmitResponse,
+  TimerRecord,
+  TodoRecord,
 } from '../types/api';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8000';
@@ -109,5 +113,68 @@ export class DashboardApiClient {
       method: 'POST',
       body: JSON.stringify({ execution_mode: executionMode, confirmed }),
     });
+  }
+
+  listWindows(): Promise<{ authorized: boolean; windows: DesktopWindow[] }> {
+    return this.request('/api/windows');
+  }
+
+  listTimers(): Promise<{ timers: TimerRecord[] }> {
+    return this.request('/api/skills/timers');
+  }
+
+  createTimer(label: string, durationSeconds: number): Promise<TimerRecord> {
+    return this.request('/api/skills/timers', {
+      method: 'POST',
+      body: JSON.stringify({ label, duration_seconds: durationSeconds }),
+    });
+  }
+
+  deleteTimer(timerId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/skills/timers/${encodeURIComponent(timerId)}`, { method: 'DELETE' });
+  }
+
+  listAlarms(): Promise<{ alarms: AlarmRecord[] }> {
+    return this.request('/api/skills/alarms');
+  }
+
+  createAlarm(label: string, timeHhmm: string, recurrence: 'once' | 'daily' = 'once'): Promise<AlarmRecord> {
+    return this.request('/api/skills/alarms', {
+      method: 'POST',
+      body: JSON.stringify({ label, time_hhmm: timeHhmm, recurrence }),
+    });
+  }
+
+  toggleAlarm(alarmId: string, enabled: boolean): Promise<{ updated: boolean }> {
+    return this.request(`/api/skills/alarms/${encodeURIComponent(alarmId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    });
+  }
+
+  deleteAlarm(alarmId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/skills/alarms/${encodeURIComponent(alarmId)}`, { method: 'DELETE' });
+  }
+
+  listTodos(): Promise<{ todos: TodoRecord[] }> {
+    return this.request('/api/skills/todos');
+  }
+
+  createTodo(title: string, priority: 'low' | 'normal' | 'high' = 'normal'): Promise<TodoRecord> {
+    return this.request('/api/skills/todos', {
+      method: 'POST',
+      body: JSON.stringify({ title, priority }),
+    });
+  }
+
+  toggleTodo(todoId: string, completed: boolean): Promise<{ updated: boolean }> {
+    return this.request(`/api/skills/todos/${encodeURIComponent(todoId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ completed }),
+    });
+  }
+
+  deleteTodo(todoId: string): Promise<{ deleted: boolean }> {
+    return this.request(`/api/skills/todos/${encodeURIComponent(todoId)}`, { method: 'DELETE' });
   }
 }

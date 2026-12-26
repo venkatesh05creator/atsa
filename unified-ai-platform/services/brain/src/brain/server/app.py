@@ -49,6 +49,8 @@ from ..protocol.models import (
 )
 from ..protocol.state_machine import TaskState, TaskStateMachine
 from ..protocol.validator import ProtocolValidator
+from ..skills.dispatcher import MultiTaskDispatcher
+from ..skills.store import TaskSkillsStore
 from .auth import SessionAuthManager
 
 
@@ -86,6 +88,30 @@ class AgentRunBody(BaseModel):
     include_screenshot: bool = True
 
 
+class TimerCreateBody(BaseModel):
+    label: str = "Timer"
+    duration_seconds: int
+
+
+class AlarmCreateBody(BaseModel):
+    label: str = "Alarm"
+    time_hhmm: str
+    recurrence: str = "once"
+
+
+class AlarmToggleBody(BaseModel):
+    enabled: bool
+
+
+class TodoCreateBody(BaseModel):
+    title: str
+    priority: str = "normal"
+
+
+class TodoToggleBody(BaseModel):
+    completed: bool
+
+
 def _make_envelope(
     message_type: MessageType,
     session_id: str,
@@ -112,7 +138,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
         allow_credentials=True,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
     auth = auth_manager or SessionAuthManager()
@@ -120,11 +146,15 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     policy = PolicyEngine()
     audit = AuditLogger()
     memory = MemoryEngine(":memory:")
+    skills_store = TaskSkillsStore(":memory:")
+    skills_dispatcher = MultiTaskDispatcher(skills_store)
 
     app.state.auth = auth
     app.state.audit = audit
     app.state.policy = policy
     app.state.memory = memory
+    app.state.skills_store = skills_store
+    app.state.skills_dispatcher = skills_dispatcher
     app.state.router = ModelRouter()
     provider_meta: list[dict[str, Any]] = []
     tasks: dict[str, TaskStateMachine] = {}
@@ -221,8 +251,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             uia_root = read_foreground_accessibility_tree(
                 screen_capture_authorized=True,
                 emergency_stop=stop,
-                max_depth=2,
-                max_nodes=40,
+                max_depth=4,
+                max_nodes=80,
             )
             els, _ = parse_accessibility_tree(uia_root)
             ctx["element_names"] = [e.name for e in els if not e.is_password and e.name]
@@ -438,10 +468,35 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             await _broadcast_update(task_id, sm.state.value, summary, TaskState.POLICY_VALIDATION.value, corr_id)
             return {"task_id": task_id, "state": sm.state.value, "summary": summary}
 
-        # Safe dry-run / local window inspection / optional configured LLM path
+        # Safe dry-run / built-in multi-task skills / screen-aware LLM path
         sm.transition(TaskState.EXECUTING, policy_approved=True)
         sm.transition(TaskState.OBSERVING)
         sm.transition(TaskState.VERIFYING)
+
+        handled, receipts, skill_summary = await asyncio.to_thread(
+            skills_dispatcher.try_dispatch, body.prompt.strip()
+        )
+        if handled:
+            evidence = skill_summary
+            sm.transition(TaskState.COMPLETED, verification_evidence=evidence)
+            app.state.task_summaries[task_id] = evidence
+            audit.record(
+                "dashboard_skills_dispatched",
+                {"task_id": task_id, "count": len(receipts), "kinds": [r.kind for r in receipts]},
+            )
+            await _broadcast_update(task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id)
+            return {
+                "task_id": task_id,
+                "state": sm.state.value,
+                "summary": evidence,
+                "provider_id": "asta-skills",
+                "model_id": "built-in",
+                "screen_shared": False,
+                "active_window": "",
+                "receipts": [
+                    {"kind": r.kind, "status": r.status, "detail": r.detail} for r in receipts
+                ],
+            }
 
         screen_ctx = await asyncio.to_thread(_collect_screen_context, include_screenshot=True, include_ocr=True)
         win_title = str(screen_ctx["window_title"])
@@ -855,6 +910,135 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             raise
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Screen preview unavailable: {exc}") from exc
+
+    @app.get("/api/windows")
+    async def list_windows(
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        if not app.state.screen_capture_authorized:
+            return {"authorized": False, "windows": []}
+
+        def _enum_visible() -> list[dict[str, Any]]:
+            results: list[dict[str, Any]] = []
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+                def _cb(hwnd: int, _lparam: int) -> bool:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    if length <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    title = buf.value.strip()
+                    if title:
+                        results.append({"hwnd": int(hwnd), "title": title})
+                    return len(results) < 40
+
+                user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            except Exception:
+                pass
+            return results
+
+        windows = await asyncio.to_thread(_enum_visible)
+        return {"authorized": True, "windows": windows}
+
+    @app.get("/api/skills/timers")
+    async def list_timers(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_bearer(authorization)
+        return {"timers": [t.__dict__ for t in app.state.skills_store.list_timers()]}
+
+    @app.post("/api/skills/timers")
+    async def create_timer(
+        body: TimerCreateBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        rec = app.state.skills_store.create_timer(label=body.label, duration_seconds=body.duration_seconds)
+        audit.record("skill_timer_created", {"timer_id": rec.timer_id, "duration_seconds": rec.duration_seconds})
+        return rec.__dict__
+
+    @app.delete("/api/skills/timers/{timer_id}")
+    async def delete_timer(
+        timer_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        _require_bearer(authorization)
+        return {"deleted": app.state.skills_store.delete_timer(timer_id)}
+
+    @app.get("/api/skills/alarms")
+    async def list_alarms(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_bearer(authorization)
+        return {"alarms": [a.__dict__ for a in app.state.skills_store.list_alarms()]}
+
+    @app.post("/api/skills/alarms")
+    async def create_alarm(
+        body: AlarmCreateBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        rec = app.state.skills_store.create_alarm(
+            label=body.label,
+            time_hhmm=body.time_hhmm,
+            recurrence=body.recurrence,
+        )
+        audit.record("skill_alarm_created", {"alarm_id": rec.alarm_id, "time_hhmm": rec.time_hhmm})
+        return rec.__dict__
+
+    @app.patch("/api/skills/alarms/{alarm_id}")
+    async def toggle_alarm(
+        alarm_id: str,
+        body: AlarmToggleBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        _require_bearer(authorization)
+        return {"updated": app.state.skills_store.toggle_alarm(alarm_id, body.enabled)}
+
+    @app.delete("/api/skills/alarms/{alarm_id}")
+    async def delete_alarm(
+        alarm_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        _require_bearer(authorization)
+        return {"deleted": app.state.skills_store.delete_alarm(alarm_id)}
+
+    @app.get("/api/skills/todos")
+    async def list_todos(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_bearer(authorization)
+        return {"todos": [t.__dict__ for t in app.state.skills_store.list_todos()]}
+
+    @app.post("/api/skills/todos")
+    async def create_todo(
+        body: TodoCreateBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        _require_bearer(authorization)
+        rec = app.state.skills_store.create_todo(title=body.title, priority=body.priority)
+        audit.record("skill_todo_created", {"todo_id": rec.todo_id})
+        return rec.__dict__
+
+    @app.patch("/api/skills/todos/{todo_id}")
+    async def toggle_todo(
+        todo_id: str,
+        body: TodoToggleBody,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        _require_bearer(authorization)
+        return {"updated": app.state.skills_store.set_todo_completed(todo_id, body.completed)}
+
+    @app.delete("/api/skills/todos/{todo_id}")
+    async def delete_todo(
+        todo_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, bool]:
+        _require_bearer(authorization)
+        return {"deleted": app.state.skills_store.delete_todo(todo_id)}
 
     @app.get("/api/memory")
     async def list_memory(authorization: str | None = Header(default=None)) -> dict[str, Any]:
