@@ -145,7 +145,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     # Auto-register providers from environment variables (e.g. loaded from gitignored .env)
     openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if openrouter_key:
-        or_model = os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.1-8b-instruct:free").strip()
+        or_model = os.environ.get("OPENROUTER_MODEL", "openrouter/free").strip()
         or_adapter = OpenAICompatibleAdapter(
             provider_id="openrouter-free",
             base_url="https://openrouter.ai/api/v1",

@@ -630,7 +630,7 @@ export function App() {
                       const next = e.target.value as 'gemini' | 'openai_compatible';
                       setProvKind(next);
                       setProvId(next === 'gemini' ? 'gemini-free' : 'openrouter-free');
-                      setProvModel(next === 'gemini' ? 'gemini-2.0-flash' : 'meta-llama/llama-3.1-8b-instruct:free');
+                      setProvModel(next === 'gemini' ? 'gemini-2.0-flash' : 'openrouter/free');
                     }}
                     className="rounded border border-slate-700 bg-slate-950 px-3 py-2"
                   >
