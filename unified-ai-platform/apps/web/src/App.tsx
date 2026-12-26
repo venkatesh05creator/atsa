@@ -656,29 +656,60 @@ export function App() {
         </main>
       ) : (
         <div className="flex-1 flex flex-col md:flex-row">
-          <nav className="border-b md:border-b-0 md:border-r border-slate-800 p-2 md:w-52 flex md:flex-col gap-1 overflow-x-auto">
-            {(['overview', 'tasks', 'screen', 'approvals', 'providers', 'devices', 'memory', 'security'] as Tab[]).map((t) => (
-              <button
-                key={t}
-                type="button"
-                onClick={() => setTab(t)}
-                className={`px-3 py-2 rounded text-left text-xs font-medium capitalize whitespace-nowrap flex items-center justify-between ${tab === t ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-900'
+          <nav className="border-b md:border-b-0 md:border-r border-slate-800 p-2 md:w-48 flex md:flex-col gap-1 overflow-x-auto">
+            {(
+              [
+                { id: 'overview', label: 'Assistant' },
+                { id: 'tasks', label: 'Tasks & Apps' },
+                { id: 'approvals', label: 'Approvals' },
+                { id: 'providers', label: 'Settings' },
+              ] as Array<{ id: Tab; label: string }>
+            ).map((item) => {
+              const isSettingsGroup =
+                item.id === 'providers' &&
+                ['screen', 'providers', 'devices', 'memory', 'security'].includes(tab);
+              const active = tab === item.id || isSettingsGroup;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`px-3 py-2 rounded text-left text-xs font-medium whitespace-nowrap flex items-center justify-between ${
+                    active ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-900'
                   }`}
-              >
-                <span>{t}</span>
-                {t === 'approvals' && pendingCount > 0 && (
-                  <span className="ml-2 rounded-full bg-amber-500 text-slate-950 px-1.5 py-0.5 text-[10px] font-bold">
-                    {pendingCount}
-                  </span>
-                )}
-              </button>
-            ))}
+                >
+                  <span>{item.label}</span>
+                  {item.id === 'approvals' && pendingCount > 0 && (
+                    <span className="ml-2 rounded-full bg-amber-500 text-slate-950 px-1.5 py-0.5 text-[10px] font-bold">
+                      {pendingCount}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </nav>
 
           <main className="flex-1 p-4 space-y-4 overflow-y-auto">
             {error && (
               <div className="rounded border border-red-700 bg-red-950/60 px-3 py-2 text-xs text-red-200">
                 {error}
+              </div>
+            )}
+
+            {['screen', 'providers', 'devices', 'memory', 'security'].includes(tab) && (
+              <div className="flex flex-wrap gap-1.5 border-b border-slate-800 pb-2">
+                {(['providers', 'screen', 'memory', 'devices', 'security'] as Tab[]).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setTab(st)}
+                    className={`px-3 py-1 rounded text-xs font-medium capitalize ${
+                      tab === st ? 'bg-slate-700 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {st}
+                  </button>
+                ))}
               </div>
             )}
 
@@ -1200,21 +1231,31 @@ export function App() {
                 <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-3 lg:col-span-3">
                   <h2 className="text-sm font-semibold">Supported Apps &amp; Websites (Direct Launch)</h2>
                   {supported ? (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                       <div className="rounded bg-slate-950 border border-slate-800 p-3 space-y-1.5">
-                        <h3 className="font-semibold text-emerald-300">Apps ({supported.apps.length})</h3>
+                        <h3 className="font-semibold text-emerald-300">Built-in Apps ({supported.apps.length})</h3>
                         <p className="text-slate-300 leading-relaxed">{supported.apps.join(', ')}</p>
                       </div>
                       <div className="rounded bg-slate-950 border border-slate-800 p-3 space-y-1.5">
                         <h3 className="font-semibold text-indigo-300">Websites ({supported.websites.length})</h3>
                         <p className="text-slate-300 leading-relaxed">{supported.websites.join(', ')} (+ any https:// URL or domain)</p>
                       </div>
+                      <div className="rounded bg-slate-950 border border-slate-800 p-3 space-y-1.5">
+                        <h3 className="font-semibold text-amber-300">
+                          Installed PC Apps ({supported.installed_apps?.length ?? 0})
+                        </h3>
+                        <p className="text-slate-300 leading-relaxed max-h-28 overflow-y-auto">
+                          {supported.installed_apps?.length
+                            ? supported.installed_apps.join(', ')
+                            : 'No Start Menu shortcuts discovered.'}
+                        </p>
+                      </div>
                     </div>
                   ) : (
                     <p className="text-xs text-slate-400">Loading supported apps &amp; websites...</p>
                   )}
                   <p className="text-[11px] text-slate-500">
-                    Anything else (like &quot;In WhatsApp, open Chandu&quot;) is handled as an in-app action instead of rejected. Unsafe schemes (file://, javascript:) and admin shells stay blocked.
+                    Try &quot;open instagram&quot;, &quot;search cats on youtube&quot;, or &quot;google fastapi&quot;. Unsafe schemes (file://, javascript:) and admin shells stay blocked.
                   </p>
                 </section>
               </div>

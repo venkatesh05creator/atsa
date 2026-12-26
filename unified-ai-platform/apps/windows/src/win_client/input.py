@@ -151,7 +151,7 @@ class SafeInputController:
                 detail=f"Simulated {button} click at ({x}, {y})",
             )
 
-        user32.SetCursorPos(int(x), int(y))
+        user32.SetCursorPos(x, y)
         down_flag = MOUSEEVENTF_LEFTDOWN if button == "left" else MOUSEEVENTF_RIGHTDOWN
         up_flag = MOUSEEVENTF_LEFTUP if button == "left" else MOUSEEVENTF_RIGHTUP
         sent = _send_inputs([
@@ -272,7 +272,7 @@ class SafeInputController:
                 detail=f"Simulated scroll delta_y={delta_y}",
             )
 
-        mouse_data = wintypes.DWORD(int(delta_y * WHEEL_DELTA) & 0xFFFFFFFF)
+        mouse_data = wintypes.DWORD((delta_y * WHEEL_DELTA) & 0xFFFFFFFF)
         sent = _send_inputs([
             INPUT(
                 type=INPUT_MOUSE,

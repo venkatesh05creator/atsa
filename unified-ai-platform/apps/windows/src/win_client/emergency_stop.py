@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from typing import Callable
+from typing import Any, Callable
 
 
 class EmergencyStopController:
@@ -12,7 +12,7 @@ class EmergencyStopController:
     def __init__(self) -> None:
         self._stopped = threading.Event()
         self._lock = threading.Lock()
-        self._callbacks: list[Callable[[], None]] = []
+        self._callbacks: list[Callable[[], Any]] = []
         self._reason: str | None = None
 
     @property
@@ -23,7 +23,7 @@ class EmergencyStopController:
     def reason(self) -> str | None:
         return self._reason
 
-    def register_callback(self, fn: Callable[[], None]) -> None:
+    def register_callback(self, fn: Callable[[], Any]) -> None:
         with self._lock:
             self._callbacks.append(fn)
 

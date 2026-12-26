@@ -67,7 +67,7 @@ class WindowsWinRtOcrBackend:
             bottom = max(int(w.bounding_rect.y + w.bounding_rect.height) for w in words)
             regions.append(
                 OcrTextRegion(
-                    text=str(line.text),
+                    text=line.text,
                     bounds=(left, top, right, bottom),
                     confidence=0.85,
                     untrusted_input=True,

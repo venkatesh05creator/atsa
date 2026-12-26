@@ -119,6 +119,7 @@ export interface AppRecipe {
 export interface SupportedSkills {
   websites: string[];
   apps: string[];
+  installed_apps?: string[];
 }
 
 export interface AgentStepRecord {

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 import httpx
 
@@ -20,7 +20,7 @@ def _map_status_error(provider_id: str, status_code: int, body: str) -> Provider
     if status_code in (401, 403):
         return ProviderCallError(provider_id, ProviderErrorKind.AUTH_FAILED, f"HTTP {status_code}")
     if status_code == 429:
-        return ProviderCallError(provider_id, ProviderErrorKind.RATE_LIMITED, f"HTTP 429 rate limited")
+        return ProviderCallError(provider_id, ProviderErrorKind.RATE_LIMITED, "HTTP 429 rate limited")
     return ProviderCallError(provider_id, ProviderErrorKind.UNAVAILABLE, f"HTTP {status_code}: {body[:160]}")
 
 
@@ -36,7 +36,7 @@ class OpenAICompatibleAdapter:
         api_key: str = "",
         is_free_tier: bool = True,
         timeout_seconds: float = 12.0,
-        client: Optional[httpx.Client] = None,
+        client: httpx.Client | None = None,
     ) -> None:
         self.provider_id = provider_id
         self.base_url = base_url.rstrip("/")
@@ -120,7 +120,7 @@ class GeminiAdapter:
         api_key: str,
         is_free_tier: bool = True,
         timeout_seconds: float = 12.0,
-        client: Optional[httpx.Client] = None,
+        client: httpx.Client | None = None,
     ) -> None:
         self.provider_id = provider_id
         self.model_id = model_id

@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-import jsonschema
-from jsonschema import Draft202012Validator, FormatChecker
+import jsonschema  # pyrefly: ignore[untyped-import]
+from jsonschema import Draft202012Validator, FormatChecker  # pyrefly: ignore[untyped-import]
 from pydantic import ValidationError
 
 from .errors import ErrorCode, ProtocolError

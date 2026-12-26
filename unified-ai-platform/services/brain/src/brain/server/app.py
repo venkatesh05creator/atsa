@@ -6,18 +6,29 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import (
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ValidationError
-
-from model_router.contracts import ModelCapability, NoAvailableProviderError, ProviderRequest
+from model_router.contracts import (
+    ModelCapability,
+    NoAvailableProviderError,
+    ProviderRequest,
+)
 from model_router.http_adapters import GeminiAdapter, OpenAICompatibleAdapter
 from model_router.router import ModelRouter
+from pydantic import BaseModel, ValidationError
 
 from ..memory.store import MemoryEngine
 from ..orchestrator.agent_loop import (
@@ -32,6 +43,7 @@ from ..policy.engine import PolicyEngine
 from ..protocol.digest import compute_action_digest
 from ..protocol.errors import ErrorCode, ProtocolError
 from ..protocol.models import (
+    SUPPORTED_PROTOCOL_VERSION,
     ActionApproval,
     ActionRequest,
     ActionType,
@@ -45,7 +57,6 @@ from ..protocol.models import (
     PolicyDecisionType,
     RiskCategory,
     SessionInfo,
-    SUPPORTED_PROTOCOL_VERSION,
 )
 from ..protocol.state_machine import TaskState, TaskStateMachine
 from ..protocol.validator import ProtocolValidator
@@ -54,6 +65,8 @@ from ..skills.recipes import AppRecipeStore
 from ..skills.session_context import VoiceSessionContext, classify_voice_control
 from ..skills.store import TaskSkillsStore
 from .auth import SessionAuthManager
+
+logger = logging.getLogger(__name__)
 
 
 class TaskSubmitBody(BaseModel):
@@ -128,7 +141,7 @@ def _make_envelope(
         "session_id": session_id,
         "device_id": device_id,
         "correlation_id": correlation_id,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "payload": payload,
     }
 
@@ -241,8 +254,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             if win is not None:
                 ctx["window_title"] = win.title
                 ctx["process_name"] = win.process_name
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Active window lookup skipped: %s", exc)
 
         if not app.state.screen_capture_authorized:
             return ctx
@@ -250,8 +263,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         try:
             # pyrefly: ignore[missing-import]
             from win_client.accessibility import read_foreground_accessibility_tree
+
             # pyrefly: ignore[missing-import]
             from win_client.emergency_stop import EmergencyStopController
+
             from ..perception.accessibility_parser import parse_accessibility_tree
 
             stop = EmergencyStopController()
@@ -263,13 +278,14 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             )
             els, _ = parse_accessibility_tree(uia_root)
             ctx["element_names"] = [e.name for e in els if not e.is_password and e.name]
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("UIA tree read skipped: %s", exc)
 
         if include_screenshot or include_ocr:
             try:
                 # pyrefly: ignore[missing-import]
                 from win_client.capture import capture_screen
+
                 # pyrefly: ignore[missing-import]
                 from win_client.emergency_stop import EmergencyStopController
 
@@ -285,8 +301,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                             if ocr.is_available():
                                 regions = ocr.recognize_sync(img)
                                 ctx["ocr_text"] = " | ".join(r.text for r in regions[:40] if r.text.strip())
-                        except Exception:
-                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("OCR skipped: %s", exc)
                     if include_screenshot:
                         scaled = img
                         if scaled.width > 640:
@@ -294,8 +310,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                         buf = io.BytesIO()
                         scaled.save(buf, format="JPEG", quality=55)
                         ctx["image_base64"] = base64.b64encode(buf.getvalue()).decode("ascii")
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Screen capture skipped: %s", exc)
 
         return ctx
 
@@ -355,7 +371,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 "session_id": "dashboard-session",
                 "state": state_val,
                 "previous_state": previous_state,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": datetime.now(UTC).isoformat(),
                 "correlation_id": correlation_id,
                 "reason": reason,
             },
@@ -364,7 +380,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         for ws in list(app.state.ws_clients):
             try:
                 await ws.send_json(msg)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 dead.append(ws)
         for ws in dead:
             app.state.ws_clients.discard(ws)
@@ -500,7 +516,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             mandatory_reason = MandatoryApprovalReason.SOFTWARE_INSTALLATION
 
         if mandatory_reason is not None:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             raw_act: dict[str, Any] = {
                 "action_id": f"act-{uuid.uuid4().hex[:8]}",
                 "session_id": "dashboard-session",
@@ -654,8 +670,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         pending = app.state.pending_actions.get(action_id)
         if pending is None:
             raise HTTPException(status_code=404, detail="Pending approval not found")
-        now = datetime.now(timezone.utc)
-        exp = pending.expiry if pending.expiry.tzinfo else pending.expiry.replace(tzinfo=timezone.utc)
+        now = datetime.now(UTC)
+        exp = pending.expiry if pending.expiry.tzinfo else pending.expiry.replace(tzinfo=UTC)
         if now >= exp:
             app.state.pending_actions.pop(action_id, None)
             raise HTTPException(status_code=410, detail="Pending approval has expired")
@@ -783,7 +799,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             approval_receipts = [r for r in receipts if r.status == "waiting_approval"]
             if approval_receipts:
                 ar = approval_receipts[0]
-                now = datetime.now(timezone.utc)
+                now = datetime.now(UTC)
                 raw_act: dict[str, Any] = {
                     "action_id": f"act-{uuid.uuid4().hex[:8]}",
                     "session_id": "dashboard-session",
@@ -867,8 +883,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         # pyrefly: ignore[missing-import]
         from win_client.emergency_stop import EmergencyStopController
+
         # pyrefly: ignore[missing-import]
         from win_client.input import SafeInputController
+
         # pyrefly: ignore[missing-import]
         from win_client.window import get_active_window
 
@@ -977,7 +995,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 else:
                     return AgentStepRecord(step_idx, proposed.thought, act, p, "denied", f"Unsupported: {act}")
                 return AgentStepRecord(step_idx, proposed.thought, act, p, "completed", obs)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 return AgentStepRecord(step_idx, proposed.thought, act, p, "error", str(exc))
 
         try:
@@ -1009,7 +1027,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     goal_pattern=body.goal.strip()[:80],
                     error=steps[-1].observation,
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             summary = f"Agent loop failed: {exc}"
             sm.transition(TaskState.FAILED, reason=summary)
             steps = []
@@ -1084,12 +1102,16 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         try:
             # pyrefly: ignore[missing-import]
             from win_client.accessibility import read_foreground_accessibility_tree
+
             # pyrefly: ignore[missing-import]
             from win_client.capture import capture_screen
+
             # pyrefly: ignore[missing-import]
             from win_client.emergency_stop import EmergencyStopController
+
             # pyrefly: ignore[missing-import]
             from win_client.window import get_active_window
+
             from ..perception.accessibility_parser import parse_accessibility_tree
             from ..perception.coordinates import get_window_dpi_scale
 
@@ -1124,7 +1146,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 "is_black": frame.is_black,
                 "capture_backend": frame.backend,
                 "image_data_url": f"data:image/jpeg;base64,{b64}",
-                "captured_at": datetime.now(timezone.utc).isoformat(),
+                "captured_at": datetime.now(UTC).isoformat(),
             }
         except HTTPException:
             raise
@@ -1162,8 +1184,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     return len(results) < 40
 
                 user32.EnumWindows(WNDENUMPROC(_cb), 0)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Window enumeration skipped: %s", exc)
             return results
 
         windows = await asyncio.to_thread(_enum_visible)
@@ -1266,6 +1288,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         return {
             "websites": sorted(KNOWN_WEBSITES.keys()),
             "apps": sorted(ALLOWED_APPS.keys()),
+            "installed_apps": sorted(app.state.skills_dispatcher.installed_apps.keys())[:80],
         }
 
     @app.get("/api/voice/context")
@@ -1492,7 +1515,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                                 "session_id": session.session_id,
                                 "state": TaskState.INTERRUPTED.value,
                                 "previous_state": None,
-                                "updated_at": datetime.now(timezone.utc).isoformat(),
+                                "updated_at": datetime.now(UTC).isoformat(),
                                 "correlation_id": env.correlation_id,
                                 "reason": "Emergency stop activated",
                             },
@@ -1526,7 +1549,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                                         "session_id": session.session_id,
                                         "state": TaskState.WAITING_FOR_APPROVAL.value,
                                         "previous_state": TaskState.POLICY_VALIDATION.value,
-                                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                                        "updated_at": datetime.now(UTC).isoformat(),
                                         "correlation_id": env.correlation_id,
                                         "reason": f"approval_digest:{decision.required_approval_digest}",
                                     },

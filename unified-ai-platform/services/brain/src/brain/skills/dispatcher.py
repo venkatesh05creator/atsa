@@ -6,9 +6,11 @@ import re
 import subprocess
 import webbrowser
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 
+from .app_discovery import discover_installed_apps, launch_discovered_app
 from .store import TaskSkillsStore
 
 KNOWN_WEBSITES: dict[str, str] = {
@@ -17,7 +19,20 @@ KNOWN_WEBSITES: dict[str, str] = {
     "github": "https://github.com",
     "gmail": "https://mail.google.com",
     "mail": "https://mail.google.com",
+    "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com",
+    "twitter": "https://x.com",
+    "x": "https://x.com",
+    "netflix": "https://www.netflix.com",
+    "spotify": "https://open.spotify.com",
+    "amazon": "https://www.amazon.in",
+    "flipkart": "https://www.flipkart.com",
+    "twitch": "https://www.twitch.tv",
+    "discord": "https://discord.com/app",
+    "telegram": "https://web.telegram.org",
     "chatgpt": "https://chatgpt.com",
+    "claude": "https://claude.ai",
+    "perplexity": "https://www.perplexity.ai",
     "openai": "https://openai.com",
     "wikipedia": "https://www.wikipedia.org",
     "stackoverflow": "https://stackoverflow.com",
@@ -127,10 +142,16 @@ class MultiTaskDispatcher:
         *,
         url_opener: Callable[[str], object] | None = None,
         app_launcher: Callable[[list[str]], object] | None = None,
+        installed_apps: dict[str, Path] | None = None,
+        shortcut_launcher: Callable[[Path], object] | None = None,
     ) -> None:
         self._store = store
         self._open_url = url_opener or webbrowser.open
         self._launch_app = app_launcher or (lambda argv: subprocess.Popen(argv, close_fds=True))
+        self.installed_apps: dict[str, Path] = (
+            installed_apps if installed_apps is not None else discover_installed_apps()
+        )
+        self._launch_shortcut = shortcut_launcher or launch_discovered_app
 
     def try_dispatch(self, prompt: str) -> tuple[bool, list[ActionReceipt], str]:
         """Attempt to execute one or more safe built-in commands from prompt.
@@ -276,10 +297,39 @@ class MultiTaskDispatcher:
             desc = ", ".join(t.title for t in todos[:10])
             return ActionReceipt("todo", "completed", f"Open daily tasks ({len(todos)}): {desc}.")
 
-        # 4. Open website / URL or allowlisted app
+        # 4. Web & YouTube search skills
+        yt_m = re.search(
+            r"^(?:search\s+(?:for\s+)?(.+?)\s+on\s+youtube|search\s+youtube\s+(?:for\s+)?(.+))$",
+            clause.strip(),
+            flags=re.IGNORECASE,
+        )
+        if yt_m:
+            q = (yt_m.group(1) or yt_m.group(2) or "").strip(" .`'\"")
+            if q:
+                url = f"https://www.youtube.com/results?search_query={quote_plus(q)}"
+                self._open_url(url)
+                return ActionReceipt("open_url", "completed", f"Searched YouTube for '{q}'.")
+
+        gg_m = re.search(
+            r"^(?:google\s+(.+)|search\s+(?:for\s+)?(.+?)\s+on\s+google|search\s+google\s+(?:for\s+)?(.+)|search\s+(?:the\s+web\s+)?for\s+(.+))$",
+            clause.strip(),
+            flags=re.IGNORECASE,
+        )
+        if gg_m:
+            q = (gg_m.group(1) or gg_m.group(2) or gg_m.group(3) or gg_m.group(4) or "").strip(" .`'\"")
+            if q:
+                url = f"https://www.google.com/search?q={quote_plus(q)}"
+                self._open_url(url)
+                return ActionReceipt("open_url", "completed", f"Searched Google for '{q}'.")
+
+        # Skip redundant "open a new tab" prefix when chained with "go to instagram.com"
+        if re.fullmatch(r"(?:open\s+(?:a\s+)?new\s+tab|new\s+tab)", low.strip()):
+            return None
+
+        # 5. Open website / URL, allowlisted app, or discovered Windows installed app
         open_m = re.search(r"^(?:please\s+)?(?:open|launch|go to|visit)\s+(.+)$", clause.strip(), flags=re.IGNORECASE)
         if open_m:
-            target = open_m.group(1).strip(" .")
+            target = open_m.group(1).strip(" .`'\"")
             t_low = target.lower()
 
             # Block dangerous URI schemes explicitly
@@ -298,7 +348,7 @@ class MultiTaskDispatcher:
                 self._open_url(url)
                 return ActionReceipt("open_url", "completed", f"Opened {target} ({url}).")
 
-            # Bare domain like "example.com" or "docs.python.org"
+            # Bare domain like "instagram.com" or "docs.python.org"
             if re.match(r"^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(?:/[^\s]*)?$", target):
                 url = f"https://{target}"
                 if is_safe_http_url(url):
@@ -316,6 +366,11 @@ class MultiTaskDispatcher:
                     "rejected",
                     f"Blocked '{target}': arbitrary shell/admin tools are not allowed.",
                 )
+
+            # Match discovered Windows Start Menu installed apps
+            if t_low in self.installed_apps:
+                self._launch_shortcut(self.installed_apps[t_low])
+                return ActionReceipt("open_app", "completed", f"Launched installed app '{target}'.")
 
             # Not a known app/URL or blocked shell — let the active-app Agent handle it
             # (e.g. "open Chandu" inside WhatsApp, "open inbox", "open first video").
