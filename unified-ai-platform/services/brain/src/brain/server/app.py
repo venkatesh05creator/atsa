@@ -37,6 +37,7 @@ from ..orchestrator.agent_loop import (
     build_chat_system_prompt,
     parse_model_step,
     run_bounded_loop,
+    scale_image_point,
 )
 from ..policy.audit import AuditLogger
 from ..policy.engine import PolicyEngine
@@ -300,6 +301,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             "element_names": [],
             "ocr_text": "",
             "image_base64": "",
+            "screen_width": 0,
+            "screen_height": 0,
+            "image_width": 0,
+            "image_height": 0,
         }
         try:
             # pyrefly: ignore[missing-import]
@@ -363,11 +368,15 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                         except Exception as exc:  # noqa: BLE001
                             logger.debug("OCR skipped: %s", exc)
                     if include_screenshot:
+                        ctx["screen_width"] = img.width
+                        ctx["screen_height"] = img.height
                         scaled = img
                         if scaled.width > 640:
                             scaled = scaled.resize(
                                 (640, max(1, int(scaled.height * (640 / scaled.width))))
                             )
+                        ctx["image_width"] = scaled.width
+                        ctx["image_height"] = scaled.height
                         buf = io.BytesIO()
                         scaled.save(buf, format="JPEG", quality=55)
                         ctx["image_base64"] = base64.b64encode(buf.getvalue()).decode(
@@ -1093,8 +1102,14 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 include_ocr=True,
             )
 
+        last_dims: dict[str, int] = {"sw": 0, "sh": 0, "iw": 0, "ih": 0}
+
         def _plan_next(step_idx: int, history: list[AgentStepRecord]):
             obs = _observe()
+            last_dims["sw"] = int(obs.get("screen_width", 0))
+            last_dims["sh"] = int(obs.get("screen_height", 0))
+            last_dims["iw"] = int(obs.get("image_width", 0))
+            last_dims["ih"] = int(obs.get("image_height", 0))
             past_exps = [
                 r.content for r in memory.retrieve(query=body.goal.strip())[:4]
             ]
@@ -1107,12 +1122,14 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     0,
                     f"Verified recipe for {best_rcp.app_name}: {' -> '.join(best_rcp.steps)}",
                 )
+            img_size = (last_dims["iw"], last_dims["ih"]) if last_dims["iw"] > 0 else None
             sys_prompt = build_agent_system_prompt(
                 str(obs["window_title"]),
                 str(obs["process_name"]),
                 obs["element_names"],
                 ocr_text=str(obs["ocr_text"]),
                 past_experiences=past_exps,
+                image_size=img_size,
             )
             hist_text = "; ".join(
                 f"step {h.step_index}: {h.action_type} -> {h.status} ({h.observation})"
@@ -1162,14 +1179,35 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     )
                     obs = f"Typed into '{target_name}': {res.detail}"
                 elif act == "CLICK_COORDINATE":
+                    tx, ty = scale_image_point(
+                        float(p.get("x", 0)),
+                        float(p.get("y", 0)),
+                        image_width=last_dims["iw"],
+                        image_height=last_dims["ih"],
+                        screen_width=last_dims["sw"],
+                        screen_height=last_dims["sh"],
+                    )
                     res = input_ctrl.click_coordinate(
-                        int(p.get("x", 0)),
-                        int(p.get("y", 0)),
+                        tx,
+                        ty,
                         input_authorized=True,
                         execution_mode=mode_val,
                     )
                     obs = res.detail
                 elif act == "TYPE_TEXT":
+                    if "x" in p and "y" in p:
+                        import time as _t
+
+                        tx, ty = scale_image_point(
+                            float(p["x"]),
+                            float(p["y"]),
+                            image_width=last_dims["iw"],
+                            image_height=last_dims["ih"],
+                            screen_width=last_dims["sw"],
+                            screen_height=last_dims["sh"],
+                        )
+                        input_ctrl.click_coordinate(tx, ty, input_authorized=True, execution_mode=mode_val)
+                        _t.sleep(0.15)
                     res = input_ctrl.type_text(
                         str(p.get("text", "")),
                         input_authorized=True,
