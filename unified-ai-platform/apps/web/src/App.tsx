@@ -30,8 +30,9 @@ function cleanAssistantText(text: string): string {
 }
 
 export function App() {
-  const [tokenInput, setTokenInput] = useState('');
   const [activeToken, setActiveToken] = useState<string | null>(null);
+  const [booting, setBooting] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [tab, setTab] = useState<Tab>('overview');
   const [state, setState] = useState<BackendState | null>(null);
   const [memory, setMemory] = useState<MemoryEntry[]>([]);
@@ -150,6 +151,34 @@ export function App() {
     }
   }, []);
 
+  const connectLocal = useCallback(async () => {
+    setBooting(true);
+    setBootError(null);
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/local-session');
+      if (!res.ok) {
+        throw new Error(`Could not connect to local Brain (${res.status}). Start scripts\\dev.ps1 and retry.`);
+      }
+      const data = (await res.json()) as { token?: string };
+      if (!data.token) {
+        throw new Error('Local Brain did not return a session token.');
+      }
+      setActiveToken(data.token);
+    } catch (err) {
+      setBootError(
+        err instanceof Error
+          ? err.message
+          : 'Could not reach local Brain at http://127.0.0.1:8000.',
+      );
+    } finally {
+      setBooting(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void connectLocal();
+  }, [connectLocal]);
+
   useEffect(() => {
     if (!activeToken) {
       setConnStatus('disconnected');
@@ -247,12 +276,6 @@ export function App() {
     }, 1500);
     return () => window.clearInterval(id);
   }, [activeToken, screenAuthorized, liveFeed]);
-
-  const handleConnect = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!tokenInput.trim()) return;
-    setActiveToken(tokenInput.trim());
-  };
 
   const handleToggleScreen = async () => {
     if (!activeToken) return;
@@ -441,28 +464,23 @@ export function App() {
 
       {!activeToken ? (
         <main className="flex-1 flex items-center justify-center p-4">
-          <form
-            onSubmit={handleConnect}
-            className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4"
-          >
-            <h2 className="text-base font-semibold">Authenticate Local Session</h2>
+          <div className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900 p-6 space-y-4 text-center">
+            <h2 className="text-base font-semibold">
+              {booting ? 'Connecting to ASTA Brain...' : 'Waiting for ASTA Brain'}
+            </h2>
             <p className="text-xs text-slate-400">
-              Enter the ephemeral loopback Bearer token issued by the Brain service. Tokens are kept in memory only.
+              {bootError ?? 'Opening your local loopback session automatically.'}
             </p>
-            <input
-              type="password"
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="Session Bearer token"
-              className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
-            />
-            <button
-              type="submit"
-              className="w-full rounded bg-indigo-600 hover:bg-indigo-500 py-2 text-sm font-medium"
-            >
-              Connect
-            </button>
-          </form>
+            {!booting && (
+              <button
+                type="button"
+                onClick={() => void connectLocal()}
+                className="w-full rounded bg-indigo-600 hover:bg-indigo-500 py-2 text-sm font-medium"
+              >
+                Retry Connection
+              </button>
+            )}
+          </div>
         </main>
       ) : (
         <div className="flex-1 flex flex-col md:flex-row">

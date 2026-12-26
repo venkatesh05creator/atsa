@@ -40,11 +40,14 @@ if (-not $env:ASTA_SESSION_TOKEN) {
     $env:ASTA_SESSION_TOKEN = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 }
 
+# Allow the local loopback dashboard to auto-connect without manual token entry
+$env:ASTA_LOCAL_AUTO_AUTH = "1"
+
 Write-Host ""
 Write-Host "==============================================" -ForegroundColor Cyan
 Write-Host " ASTA Control Brain : http://127.0.0.1:8000" -ForegroundColor Green
 Write-Host " ASTA Web Dashboard : http://127.0.0.1:5173" -ForegroundColor Green
-Write-Host " ASTA_SESSION_TOKEN : $env:ASTA_SESSION_TOKEN" -ForegroundColor Yellow
+Write-Host " Auto-Auth          : Enabled (loopback only)" -ForegroundColor Yellow
 Write-Host "==============================================" -ForegroundColor Cyan
 Write-Host ""
 

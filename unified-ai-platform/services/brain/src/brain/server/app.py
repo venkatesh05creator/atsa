@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ValidationError
 
@@ -332,6 +332,16 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "protocol_version": SUPPORTED_PROTOCOL_VERSION, "mode": "dry_run"}
+
+    @app.get("/api/local-session")
+    async def local_session(request: Request) -> dict[str, str]:
+        """Issue the ephemeral session token automatically for local dev loopback only."""
+        if os.environ.get("ASTA_LOCAL_AUTO_AUTH", "").strip() != "1":
+            raise HTTPException(status_code=403, detail="Automatic local session bootstrap is disabled.")
+        client_host = request.client.host if request.client else ""
+        if client_host not in ("127.0.0.1", "::1", "localhost"):
+            raise HTTPException(status_code=403, detail="Local session bootstrap is restricted to loopback.")
+        return {"token": auth.token}
 
     @app.get("/api/state")
     async def get_state(authorization: str | None = Header(default=None)) -> dict[str, Any]:
