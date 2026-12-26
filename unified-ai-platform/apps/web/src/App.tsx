@@ -1,16 +1,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { DashboardApiClient } from './api/client';
-import type { BackendState, MemoryEntry, ProviderInfo, ScreenPreview } from './types/api';
+import type {
+  AgentStepRecord,
+  BackendState,
+  MemoryEntry,
+  ProviderInfo,
+  ScreenPreview,
+} from './types/api';
 
 type Tab = 'overview' | 'screen' | 'approvals' | 'providers' | 'devices' | 'memory' | 'security';
 type ConnStatus = 'disconnected' | 'connecting' | 'connected';
+type ComposerMode = 'chat' | 'agent';
 
 interface ChatEntry {
   id: string;
+  taskId?: string;
   role: 'user' | 'assistant' | 'system';
   text: string;
   state?: string;
+  providerBadge?: string;
+  screenShared?: boolean;
+  steps?: AgentStepRecord[];
   timestamp: string;
+}
+
+function cleanAssistantText(text: string): string {
+  // Strip any legacy "[provider/model] " prefix so replies always read naturally
+  return text.replace(/^\[[^/\]]+\/[^\]]+\]\s*/, '');
 }
 
 export function App() {
@@ -30,12 +46,15 @@ export function App() {
   const [liveFeed, setLiveFeed] = useState(false);
   const [showLiveModal, setShowLiveModal] = useState(false);
   const [prompt, setPrompt] = useState('');
+  const [composerMode, setComposerMode] = useState<ComposerMode>('chat');
+  const [isSending, setIsSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [voiceActive, setVoiceActive] = useState(false);
   const [connStatus, setConnStatus] = useState<ConnStatus>('disconnected');
   const [chat, setChat] = useState<ChatEntry[]>([]);
   const [voiceNote, setVoiceNote] = useState<string | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const seenTaskIdsRef = useRef<Set<string>>(new Set());
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
 
   const stopVoice = useCallback(() => {
@@ -116,6 +135,13 @@ export function App() {
         client.listProviders(),
       ]);
       setState(st);
+      if (typeof st.screen_capture_authorized === 'boolean') {
+        setScreenAuthorized(st.screen_capture_authorized);
+        if (!st.screen_capture_authorized) {
+          setScreenPreview(null);
+          setLiveFeed(false);
+        }
+      }
       setMemory(mem.entries);
       setProviders(prov.providers);
       setError(null);
@@ -166,12 +192,21 @@ export function App() {
           return;
         }
         if (msg.message_type === 'TASK_STATE_UPDATE' && msg.payload) {
+          const tid = msg.payload?.task_id;
+          if (tid && seenTaskIdsRef.current.has(tid)) {
+            void refresh(activeToken);
+            return;
+          }
+          if (tid) seenTaskIdsRef.current.add(tid);
+          const rawText =
+            msg.payload?.reason || `Task ${tid ?? ''} -> ${msg.payload?.state ?? ''}`;
           setChat((prev) => [
             ...prev,
             {
               id: crypto.randomUUID(),
+              taskId: tid,
               role: 'assistant',
-              text: msg.payload?.reason || `Task ${msg.payload?.task_id ?? ''} -> ${msg.payload?.state ?? ''}`,
+              text: cleanAssistantText(rawText),
               state: msg.payload?.state,
               timestamp: msg.timestamp,
             },
@@ -219,32 +254,101 @@ export function App() {
     setActiveToken(tokenInput.trim());
   };
 
+  const handleToggleScreen = async () => {
+    if (!activeToken) return;
+    const next = !screenAuthorized;
+    try {
+      const res = await new DashboardApiClient(activeToken).setScreenPermission(next);
+      setScreenAuthorized(res.authorized);
+      if (!res.authorized) {
+        setScreenPreview(null);
+        setLiveFeed(false);
+      } else {
+        const frame = await new DashboardApiClient(activeToken).fetchScreenPreview();
+        setScreenPreview(frame);
+      }
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Screen permission update failed');
+    }
+  };
+
+  const handleCaptureFrame = async () => {
+    if (!activeToken || !screenAuthorized) return;
+    try {
+      const frame = await new DashboardApiClient(activeToken).fetchScreenPreview();
+      setScreenPreview(frame);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Capture failed');
+    }
+  };
+
   const handleSubmitTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeToken || !prompt.trim()) return;
+    if (!activeToken || !prompt.trim() || isSending) return;
     const text = prompt.trim();
     setPrompt('');
+    setIsSending(true);
     setChat((prev) => [
       ...prev,
       { id: crypto.randomUUID(), role: 'user', text, timestamp: new Date().toISOString() },
     ]);
     try {
-      const res = await new DashboardApiClient(activeToken).submitTask(text);
-      if (connStatus !== 'connected') {
+      const client = new DashboardApiClient(activeToken);
+      if (composerMode === 'agent') {
+        const res = await client.runAgent(text, 5, screenAuthorized);
+        seenTaskIdsRef.current.add(res.task_id);
         setChat((prev) => [
           ...prev,
           {
             id: crypto.randomUUID(),
+            taskId: res.task_id,
             role: 'assistant',
-            text: `Task ${res.task_id}: ${res.state}`,
+            text: cleanAssistantText(res.summary),
             state: res.state,
+            providerBadge: `agent · ${res.execution_mode}`,
+            screenShared: screenAuthorized,
+            steps: res.steps,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      } else {
+        const res = await client.submitTask(text);
+        seenTaskIdsRef.current.add(res.task_id);
+        const badge =
+          res.provider_id && res.model_id ? `${res.provider_id} · ${res.model_id}` : undefined;
+        setChat((prev) => [
+          ...prev,
+          {
+            id: crypto.randomUUID(),
+            taskId: res.task_id,
+            role: 'assistant',
+            text: cleanAssistantText(res.summary),
+            state: res.state,
+            providerBadge: badge,
+            screenShared: res.screen_shared,
             timestamp: new Date().toISOString(),
           },
         ]);
       }
+      setError(null);
       await refresh(activeToken);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Task submission failed');
+      const msg = err instanceof Error ? err.message : 'Request failed';
+      setError(msg);
+      setChat((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'system',
+          text: msg,
+          state: 'ERROR',
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+    } finally {
+      setIsSending(false);
     }
   };
 
@@ -390,81 +494,231 @@ export function App() {
             )}
 
             {tab === 'overview' && (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 flex flex-col gap-3 min-h-[380px]">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-sm font-semibold">Chat &amp; Voice Controls</h2>
+              <div className="space-y-4">
+                <section className="rounded-lg border border-slate-800 bg-slate-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    {screenPreview ? (
+                      <img
+                        src={screenPreview.image_data_url}
+                        alt="Live screen thumbnail"
+                        onClick={() => setTab('screen')}
+                        className="h-14 w-24 rounded border border-slate-700 object-cover bg-black cursor-pointer shrink-0"
+                        title="Open full Screen tab"
+                      />
+                    ) : (
+                      <div className="h-14 w-24 rounded border border-dashed border-slate-700 bg-slate-950 flex items-center justify-center text-[10px] text-slate-500 shrink-0">
+                        {screenAuthorized ? 'No frame' : 'Screen off'}
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`inline-block h-2 w-2 rounded-full ${
+                            screenAuthorized ? 'bg-emerald-400' : 'bg-slate-600'
+                          }`}
+                        />
+                        <span className="text-xs font-semibold">
+                          {screenAuthorized ? 'Screen Sharing: ON' : 'Screen Sharing: OFF'}
+                        </span>
+                        {screenAuthorized && liveFeed && (
+                          <span className="rounded bg-amber-900/60 border border-amber-700 px-1.5 py-0.5 text-[10px] text-amber-200">
+                            LIVE
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-400 truncate max-w-md">
+                        {screenAuthorized
+                          ? screenPreview
+                            ? `${screenPreview.window_title || 'Active desktop'} · ${screenPreview.element_count} UI elements · ${screenPreview.redacted_password_count} passwords redacted`
+                            : 'Authorized — click Snap or send a message to share your screen with ASTA.'
+                          : 'Turn on screen sharing so ASTA can see your screen and help directly.'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={toggleVoice}
-                      className={`px-2.5 py-1 rounded text-[11px] font-medium ${
-                        voiceActive ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+                      onClick={() => void handleToggleScreen()}
+                      className={`px-3 py-1.5 rounded text-xs font-medium ${
+                        screenAuthorized
+                          ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                          : 'bg-indigo-600 hover:bg-indigo-500 text-white'
                       }`}
                     >
-                      {voiceActive ? 'Listening (Stop)' : 'Voice Input'}
+                      {screenAuthorized ? 'Stop Sharing' : 'Share Screen: ON'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!screenAuthorized}
+                      onClick={() => setLiveFeed((v) => !v)}
+                      className={`px-2.5 py-1.5 rounded text-xs font-medium disabled:opacity-40 ${
+                        liveFeed ? 'bg-amber-600 text-white' : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                      }`}
+                    >
+                      {liveFeed ? 'Live: ON' : 'Live Feed'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!screenAuthorized}
+                      onClick={() => void handleCaptureFrame()}
+                      className="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs font-medium"
+                    >
+                      Snap
                     </button>
                   </div>
-                  {voiceNote && <p className="text-[11px] text-amber-300">{voiceNote}</p>}
+                </section>
 
-                  <div className="flex-1 rounded border border-slate-800 bg-slate-950 p-3 space-y-2 overflow-y-auto max-h-72 text-xs">
-                    {chat.length === 0 ? (
-                      <p className="text-slate-500">
-                        Try: &quot;What is my active window?&quot; or &quot;Send email to team&quot;.
-                      </p>
-                    ) : (
-                      chat.map((entry) => (
-                        <div
-                          key={entry.id}
-                          className={`rounded px-2.5 py-1.5 ${
-                            entry.role === 'user'
-                              ? 'bg-indigo-950/70 border border-indigo-800/60 text-indigo-100'
-                              : entry.role === 'system'
-                                ? 'bg-red-950/60 border border-red-800/60 text-red-200'
-                                : 'bg-slate-900 border border-slate-800 text-slate-200'
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 flex flex-col gap-3 min-h-[400px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-sm font-semibold">Chat &amp; Voice Controls</h2>
+                      <div className="flex items-center gap-2">
+                        <div className="inline-flex rounded border border-slate-700 bg-slate-950 p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => setComposerMode('chat')}
+                            className={`px-2 py-0.5 rounded font-medium ${
+                              composerMode === 'chat' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Chat
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setComposerMode('agent')}
+                            className={`px-2 py-0.5 rounded font-medium ${
+                              composerMode === 'agent' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            Agent
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={toggleVoice}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${
+                            voiceActive ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
                           }`}
                         >
-                          <div className="flex justify-between text-[10px] text-slate-400 mb-0.5">
-                            <span className="uppercase font-semibold">{entry.role}</span>
-                            {entry.state && <span className="font-mono text-indigo-300">{entry.state}</span>}
+                          {voiceActive ? 'Listening (Stop)' : 'Voice Input'}
+                        </button>
+                      </div>
+                    </div>
+                    {voiceNote && <p className="text-[11px] text-amber-300">{voiceNote}</p>}
+
+                    <div className="flex-1 rounded border border-slate-800 bg-slate-950 p-3 space-y-2.5 overflow-y-auto max-h-80 text-xs">
+                      {chat.length === 0 ? (
+                        <p className="text-slate-500">
+                          Turn on <strong>Share Screen</strong> above and ask &quot;What&apos;s on my screen?&quot;,
+                          or switch to <strong>Agent</strong> mode for step-by-step desktop tasks.
+                        </p>
+                      ) : (
+                        chat.map((entry) => (
+                          <div
+                            key={entry.id}
+                            className={`rounded px-3 py-2 ${
+                              entry.role === 'user'
+                                ? 'bg-indigo-950/70 border border-indigo-800/60 text-indigo-100'
+                                : entry.role === 'system'
+                                  ? 'bg-red-950/60 border border-red-800/60 text-red-200'
+                                  : 'bg-slate-900 border border-slate-800 text-slate-100'
+                            }`}
+                          >
+                            <div className="flex flex-wrap justify-between items-center gap-1 text-[10px] text-slate-400 mb-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="uppercase font-semibold">
+                                  {entry.role === 'assistant' ? 'ASTA' : entry.role}
+                                </span>
+                                {entry.screenShared && (
+                                  <span className="rounded bg-emerald-950 border border-emerald-800 px-1.5 py-0.5 text-emerald-300">
+                                    screen shared
+                                  </span>
+                                )}
+                                {entry.providerBadge && (
+                                  <span className="text-slate-500">{entry.providerBadge}</span>
+                                )}
+                              </div>
+                              {entry.state && <span className="font-mono text-indigo-300">{entry.state}</span>}
+                            </div>
+                            <p className="whitespace-pre-wrap leading-relaxed">{entry.text}</p>
+                            {entry.steps && entry.steps.length > 0 && (
+                              <ol className="mt-2 space-y-1 border-t border-slate-800 pt-2 text-[11px]">
+                                {entry.steps.map((s) => (
+                                  <li key={s.step_index} className="rounded bg-slate-950 px-2 py-1 border border-slate-800/80">
+                                    <div className="flex justify-between">
+                                      <span className="font-mono text-amber-300">
+                                        #{s.step_index} {s.action_type}
+                                      </span>
+                                      <span className="text-slate-400">{s.status}</span>
+                                    </div>
+                                    {s.observation && <p className="text-slate-300 mt-0.5">{s.observation}</p>}
+                                  </li>
+                                ))}
+                              </ol>
+                            )}
                           </div>
-                          <p>{entry.text}</p>
+                        ))
+                      )}
+                      {isSending && (
+                        <div className="rounded bg-slate-900 border border-slate-800 px-3 py-2 text-slate-400 italic">
+                          {composerMode === 'agent'
+                            ? 'Observing screen and running agent steps...'
+                            : screenAuthorized
+                              ? 'Looking at your screen and thinking...'
+                              : 'Thinking...'}
                         </div>
-                      ))
+                      )}
+                    </div>
+
+                    <form onSubmit={handleSubmitTask} className="flex gap-2">
+                      <input
+                        value={prompt}
+                        onChange={(e) => setPrompt(e.target.value)}
+                        placeholder={
+                          composerMode === 'agent'
+                            ? 'Describe a desktop task for Agent mode...'
+                            : screenAuthorized
+                              ? 'Ask anything about your screen or chat naturally...'
+                              : 'Message ASTA...'
+                        }
+                        className="flex-1 rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isSending}
+                        className={`px-4 py-1.5 rounded text-xs font-medium disabled:opacity-50 ${
+                          composerMode === 'agent'
+                            ? 'bg-amber-600 hover:bg-amber-500 text-white'
+                            : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                        }`}
+                      >
+                        {isSending ? 'Working...' : composerMode === 'agent' ? 'Run' : 'Send'}
+                      </button>
+                    </form>
+                  </section>
+
+                  <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-2">
+                    <h2 className="text-sm font-semibold">Live Task Timeline ({state?.tasks.length ?? 0})</h2>
+                    {state?.tasks.length ? (
+                      <ul className="space-y-2 text-xs max-h-96 overflow-y-auto">
+                        {state.tasks.map((t) => (
+                          <li key={t.task_id} className="rounded bg-slate-950 border border-slate-800 px-3 py-2 space-y-1">
+                            <div className="flex justify-between items-center">
+                              <span className="font-medium">{t.task_id}</span>
+                              <span className="font-mono text-indigo-300">{t.state}</span>
+                            </div>
+                            {t.summary && (
+                              <p className="text-slate-300 whitespace-pre-wrap">{cleanAssistantText(t.summary)}</p>
+                            )}
+                            <p className="text-[10px] text-slate-500">{t.updated_at}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="text-xs text-slate-400">No tasks yet.</p>
                     )}
-                  </div>
-
-                  <form onSubmit={handleSubmitTask} className="flex gap-2">
-                    <input
-                      value={prompt}
-                      onChange={(e) => setPrompt(e.target.value)}
-                      placeholder="Describe a task..."
-                      className="flex-1 rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm"
-                    />
-                    <button type="submit" className="px-4 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-xs font-medium">
-                      Send
-                    </button>
-                  </form>
-                </section>
-
-                <section className="rounded-lg border border-slate-800 bg-slate-900 p-4 space-y-2">
-                  <h2 className="text-sm font-semibold">Live Task Timeline ({state?.tasks.length ?? 0})</h2>
-                  {state?.tasks.length ? (
-                    <ul className="space-y-2 text-xs max-h-80 overflow-y-auto">
-                      {state.tasks.map((t) => (
-                        <li key={t.task_id} className="rounded bg-slate-950 border border-slate-800 px-3 py-2 space-y-1">
-                          <div className="flex justify-between items-center">
-                            <span className="font-medium">{t.task_id}</span>
-                            <span className="font-mono text-indigo-300">{t.state}</span>
-                          </div>
-                          {t.summary && <p className="text-slate-300">{t.summary}</p>}
-                          <p className="text-[10px] text-slate-500">{t.updated_at}</p>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="text-xs text-slate-400">No tasks yet.</p>
-                  )}
-                </section>
+                  </section>
+                </div>
               </div>
             )}
 

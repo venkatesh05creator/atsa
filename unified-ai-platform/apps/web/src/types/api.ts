@@ -31,6 +31,7 @@ export interface AuditEvent {
 export interface BackendState {
   protocol_version: string;
   execution_mode: 'dry_run' | 'live';
+  screen_capture_authorized?: boolean;
   devices: DeviceStatus[];
   tasks: TaskSummary[];
   pending_approvals: PendingApproval[];
@@ -54,6 +55,33 @@ export interface ProviderInfo {
   requests_used: number;
   request_limit: number;
   exhausted: boolean;
+}
+
+export interface TaskSubmitResponse {
+  task_id: string;
+  state: string;
+  summary: string;
+  provider_id?: string | null;
+  model_id?: string | null;
+  screen_shared?: boolean;
+  active_window?: string;
+}
+
+export interface AgentStepRecord {
+  step_index: number;
+  thought: string;
+  action_type: string;
+  parameters: Record<string, unknown>;
+  status: string;
+  observation: string;
+}
+
+export interface AgentRunResponse {
+  task_id: string;
+  state: string;
+  execution_mode: 'dry_run' | 'live';
+  summary: string;
+  steps: AgentStepRecord[];
 }
 
 export interface ScreenPreview {

@@ -92,6 +92,8 @@ class ModelRouter:
                     prompt=request.prompt,
                     required_capability=request.required_capability,
                     context_summary=summary,
+                    image_base64=request.image_base64,
+                    image_mime_type=request.image_mime_type,
                 )
                 used_fallback = True
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -22,6 +23,7 @@ from ..memory.store import MemoryEngine
 from ..orchestrator.agent_loop import (
     AgentStepRecord,
     build_agent_system_prompt,
+    build_chat_system_prompt,
     parse_model_step,
     run_bounded_loop,
 )
@@ -180,6 +182,113 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             "authenticated": gem_adapter.authenticated,
         })
 
+    def _collect_screen_context(
+        *,
+        include_screenshot: bool = True,
+        include_ocr: bool = True,
+    ) -> dict[str, Any]:
+        """Collect permitted active-window, UIA, OCR, and optional screenshot context."""
+        ctx: dict[str, Any] = {
+            "screen_shared": app.state.screen_capture_authorized,
+            "window_title": "",
+            "process_name": "",
+            "element_names": [],
+            "ocr_text": "",
+            "image_base64": "",
+        }
+        try:
+            # pyrefly: ignore[missing-import]
+            from win_client.window import get_active_window
+
+            win = get_active_window()
+            if win is not None:
+                ctx["window_title"] = win.title
+                ctx["process_name"] = win.process_name
+        except Exception:
+            pass
+
+        if not app.state.screen_capture_authorized:
+            return ctx
+
+        try:
+            # pyrefly: ignore[missing-import]
+            from win_client.accessibility import read_foreground_accessibility_tree
+            # pyrefly: ignore[missing-import]
+            from win_client.emergency_stop import EmergencyStopController
+            from ..perception.accessibility_parser import parse_accessibility_tree
+
+            stop = EmergencyStopController()
+            uia_root = read_foreground_accessibility_tree(
+                screen_capture_authorized=True,
+                emergency_stop=stop,
+                max_depth=2,
+                max_nodes=40,
+            )
+            els, _ = parse_accessibility_tree(uia_root)
+            ctx["element_names"] = [e.name for e in els if not e.is_password and e.name]
+        except Exception:
+            pass
+
+        if include_screenshot or include_ocr:
+            try:
+                # pyrefly: ignore[missing-import]
+                from win_client.capture import capture_screen
+                # pyrefly: ignore[missing-import]
+                from win_client.emergency_stop import EmergencyStopController
+
+                stop = EmergencyStopController()
+                frame = capture_screen(screen_capture_authorized=True, emergency_stop=stop)
+                if not frame.is_black:
+                    img = frame.image
+                    if include_ocr:
+                        try:
+                            from ..perception.ocr import WindowsWinRtOcrBackend
+
+                            ocr = WindowsWinRtOcrBackend()
+                            if ocr.is_available():
+                                regions = ocr.recognize_sync(img)
+                                ctx["ocr_text"] = " | ".join(r.text for r in regions[:40] if r.text.strip())
+                        except Exception:
+                            pass
+                    if include_screenshot:
+                        scaled = img
+                        if scaled.width > 960:
+                            scaled = scaled.resize((960, max(1, int(scaled.height * (960 / scaled.width)))))
+                        buf = io.BytesIO()
+                        scaled.save(buf, format="JPEG", quality=65)
+                        ctx["image_base64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+            except Exception:
+                pass
+
+        return ctx
+
+    def _route_with_vision_fallback(
+        *,
+        prompt: str,
+        system_context: str,
+        image_base64: str,
+    ):
+        """Try VISION when an image is attached; fall back cleanly to text+OCR if rejected."""
+        if image_base64:
+            try:
+                return app.state.router.route(
+                    ProviderRequest(
+                        prompt=prompt,
+                        required_capability=ModelCapability.VISION,
+                        context_summary=system_context,
+                        image_base64=image_base64,
+                    )
+                )
+            except NoAvailableProviderError:
+                pass
+        return app.state.router.route(
+            ProviderRequest(
+                prompt=prompt,
+                required_capability=ModelCapability.TEXT_PLANNING,
+                context_summary=system_context,
+            )
+        )
+
     async def _broadcast_update(
         task_id: str,
         state_val: str,
@@ -324,35 +433,48 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         sm.transition(TaskState.OBSERVING)
         sm.transition(TaskState.VERIFYING)
 
-        win_context = ""
-        try:
-            # pyrefly: ignore[missing-import]
-            from win_client.window import get_active_window
-
-            win = get_active_window()
-            if win is not None:
-                win_context = f"Active window: '{win.title}' ({win.process_name})"
-        except Exception:
-            pass
+        screen_ctx = await asyncio.to_thread(_collect_screen_context, include_screenshot=True, include_ocr=True)
+        win_title = str(screen_ctx["window_title"])
+        win_proc = str(screen_ctx["process_name"])
+        win_context = f"Active window: '{win_title}' ({win_proc})" if win_title else ""
+        screen_shared = bool(screen_ctx["screen_shared"])
+        provider_id: str | None = None
+        model_id: str | None = None
 
         if app.state.provider_meta:
+            sys_prompt = build_chat_system_prompt(
+                screen_shared=screen_shared,
+                window_title=win_title,
+                process_name=win_proc,
+                element_names=screen_ctx["element_names"],
+                ocr_text=str(screen_ctx["ocr_text"]),
+            )
             try:
-                llm_resp = app.state.router.route(
-                    ProviderRequest(
-                        prompt=body.prompt.strip(),
-                        required_capability=ModelCapability.TEXT_PLANNING,
-                        context_summary=win_context,
-                    )
+                llm_resp = _route_with_vision_fallback(
+                    prompt=body.prompt.strip(),
+                    system_context=sys_prompt,
+                    image_base64=str(screen_ctx["image_base64"]),
                 )
-                evidence = f"[{llm_resp.provider_id}/{llm_resp.model_id}] {llm_resp.text}"
+                evidence = llm_resp.text.strip() or "I didn't get a response back from the model. Try asking again!"
+                provider_id = llm_resp.provider_id
+                model_id = llm_resp.model_id
             except NoAvailableProviderError as exc:
-                evidence = str(exc)
-        elif any(k in lower for k in ("window", "screen", "active")) and win_context:
-            evidence = win_context
+                evidence = f"I couldn't reach a configured AI provider right now: {exc}"
+        elif any(k in lower for k in ("window", "screen", "active")):
+            if screen_shared:
+                ocr_snip = str(screen_ctx["ocr_text"]).strip()
+                evidence = win_context or "Screen sharing is on."
+                if ocr_snip:
+                    evidence += f" I can read: {ocr_snip[:240]}"
+            else:
+                evidence = (
+                    "Screen sharing is currently turned off for your privacy. "
+                    "Click 'Share Screen: ON' in the Overview panel and I'll be able to see your screen!"
+                )
         else:
             evidence = (
-                f"Processed in dry_run mode: '{body.prompt.strip()}' "
-                "(configure a free-tier provider in Providers tab for live LLM replies)"
+                f"Got it: '{body.prompt.strip()}' (dry_run mode). "
+                "Add a free-tier provider in the Providers tab whenever you want live AI replies."
             )
 
         sm.transition(TaskState.COMPLETED, verification_evidence=evidence)
@@ -363,9 +485,24 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             category="task_summary",
             content=evidence,
         )
-        audit.record("dashboard_task_completed", {"task_id": task_id, "evidence": evidence})
+        audit.record(
+            "dashboard_task_completed",
+            {
+                "task_id": task_id,
+                "screen_shared": screen_shared,
+                "provider_id": provider_id or "local",
+            },
+        )
         await _broadcast_update(task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id)
-        return {"task_id": task_id, "state": sm.state.value, "summary": evidence}
+        return {
+            "task_id": task_id,
+            "state": sm.state.value,
+            "summary": evidence,
+            "provider_id": provider_id,
+            "model_id": model_id,
+            "screen_shared": screen_shared,
+            "active_window": win_title,
+        }
 
     @app.post("/api/approvals/{action_id}/decide")
     async def decide_approval(
@@ -503,68 +640,38 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         app.state.tasks[task_id] = sm
 
         # pyrefly: ignore[missing-import]
-        from win_client.accessibility import read_foreground_accessibility_tree
-        # pyrefly: ignore[missing-import]
-        from win_client.capture import capture_screen
-        # pyrefly: ignore[missing-import]
         from win_client.emergency_stop import EmergencyStopController
         # pyrefly: ignore[missing-import]
         from win_client.input import SafeInputController
         # pyrefly: ignore[missing-import]
         from win_client.window import get_active_window
-        from ..perception.accessibility_parser import parse_accessibility_tree
 
         stop = EmergencyStopController()
         input_ctrl = SafeInputController(stop)
         mode_val = app.state.execution_mode.value
 
-        def _observe() -> tuple[str, str, list[str], str]:
-            win = get_active_window()
-            title = win.title if win else ""
-            proc = win.process_name if win else ""
-            names: list[str] = []
-            img_b64 = ""
-            if app.state.screen_capture_authorized:
-                try:
-                    uia_root = read_foreground_accessibility_tree(
-                        screen_capture_authorized=True,
-                        emergency_stop=stop,
-                        max_depth=2,
-                        max_nodes=40,
-                    )
-                    els, _ = parse_accessibility_tree(uia_root)
-                    names = [e.name for e in els if not e.is_password and e.name]
-                except Exception:
-                    pass
-                if body.include_screenshot:
-                    try:
-                        frame = capture_screen(screen_capture_authorized=True, emergency_stop=stop)
-                        if not frame.is_black:
-                            img = frame.image
-                            if img.width > 960:
-                                img = img.resize((960, max(1, int(img.height * (960 / img.width)))))
-                            buf = io.BytesIO()
-                            img.save(buf, format="JPEG", quality=65)
-                            img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-                    except Exception:
-                        pass
-            return title, proc, names, img_b64
+        def _observe() -> dict[str, Any]:
+            return _collect_screen_context(
+                include_screenshot=body.include_screenshot,
+                include_ocr=True,
+            )
 
         def _plan_next(step_idx: int, history: list[AgentStepRecord]):
-            title, proc, names, img_b64 = _observe()
-            sys_prompt = build_agent_system_prompt(title, proc, names)
+            obs = _observe()
+            sys_prompt = build_agent_system_prompt(
+                str(obs["window_title"]),
+                str(obs["process_name"]),
+                obs["element_names"],
+                ocr_text=str(obs["ocr_text"]),
+            )
             hist_text = "; ".join(
                 f"step {h.step_index}: {h.action_type} -> {h.status} ({h.observation})" for h in history
             )
             prompt = f"Goal: {body.goal}\nStep: {step_idx}\nHistory: {hist_text or 'none'}"
-            req_cap = ModelCapability.VISION if img_b64 else ModelCapability.TEXT_PLANNING
-            resp = app.state.router.route(
-                ProviderRequest(
-                    prompt=prompt,
-                    required_capability=req_cap,
-                    context_summary=sys_prompt,
-                    image_base64=img_b64,
-                )
+            resp = _route_with_vision_fallback(
+                prompt=prompt,
+                system_context=sys_prompt,
+                image_base64=str(obs["image_base64"]),
             )
             return parse_model_step(resp.text)
 
@@ -612,7 +719,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         try:
             sm.transition(TaskState.EXECUTING, policy_approved=True)
-            steps = run_bounded_loop(
+            steps = await asyncio.to_thread(
+                run_bounded_loop,
                 max_steps=body.max_steps,
                 plan_next=_plan_next,
                 execute_step=_exec_step,

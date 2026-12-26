@@ -1,4 +1,11 @@
-import type { BackendState, MemoryEntry, ProviderInfo, ScreenPreview } from '../types/api';
+import type {
+  AgentRunResponse,
+  BackendState,
+  MemoryEntry,
+  ProviderInfo,
+  ScreenPreview,
+  TaskSubmitResponse,
+} from '../types/api';
 
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8000';
 
@@ -31,10 +38,17 @@ export class DashboardApiClient {
     return this.request<BackendState>('/api/state');
   }
 
-  submitTask(prompt: string): Promise<{ task_id: string; state: string }> {
-    return this.request('/api/tasks', {
+  submitTask(prompt: string): Promise<TaskSubmitResponse> {
+    return this.request<TaskSubmitResponse>('/api/tasks', {
       method: 'POST',
       body: JSON.stringify({ prompt }),
+    });
+  }
+
+  runAgent(goal: string, maxSteps = 5, includeScreenshot = true): Promise<AgentRunResponse> {
+    return this.request<AgentRunResponse>('/api/agent/run', {
+      method: 'POST',
+      body: JSON.stringify({ goal, max_steps: maxSteps, include_screenshot: includeScreenshot }),
     });
   }
 
