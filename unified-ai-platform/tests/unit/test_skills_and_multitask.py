@@ -110,3 +110,34 @@ def test_skills_and_windows_endpoints() -> None:
     data = chat_resp.json()
     assert data["provider_id"] == "asta-skills"
     assert len(data["receipts"]) == 2
+
+
+def test_parse_model_step_extracts_embedded_json_after_prose() -> None:
+    from brain.orchestrator.agent_loop import parse_model_step
+
+    raw = (
+        "I'll open the Windows Start menu so I can search for WhatsApp.\n\n"
+        '{"thought":"Press Windows key","action_type":"PRESS_KEY","parameters":{"key":"win"}}'
+    )
+    step = parse_model_step(raw)
+    assert step.action_type == "PRESS_KEY"
+    assert step.parameters == {"key": "win"}
+
+
+def test_agent_mode_dispatches_open_whatsapp_and_records_experience() -> None:
+    opened_urls: list[str] = []
+    auth = SessionAuthManager(initial_token="agent-tok")
+    app = create_app(auth_manager=auth)
+    app.state.skills_dispatcher._open_url = lambda u: opened_urls.append(u)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer agent-tok"}
+
+    resp = client.post("/api/agent/run", json={"goal": "open whatsapp"}, headers=headers)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["state"] == "COMPLETED"
+    assert opened_urls == ["https://web.whatsapp.com"]
+    assert data["steps"][0]["action_type"] == "OPEN_URL"
+    # Verify experience was recorded into user-visible memory
+    mem = client.get("/api/memory", headers=headers).json()["entries"]
+    assert any("open whatsapp" in e["content"].lower() for e in mem)

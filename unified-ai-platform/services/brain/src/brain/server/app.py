@@ -506,6 +506,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         provider_id: str | None = None
         model_id: str | None = None
 
+        # Retrieve relevant past experiences (user-visible & deletable in Memory tab)
+        past_exps = [r.content for r in memory.retrieve(query=body.prompt.strip())[:4]]
+
         if app.state.provider_meta:
             sys_prompt = build_chat_system_prompt(
                 screen_shared=screen_shared,
@@ -513,6 +516,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 process_name=win_proc,
                 element_names=screen_ctx["element_names"],
                 ocr_text=str(screen_ctx["ocr_text"]),
+                past_experiences=past_exps,
             )
             try:
                 llm_resp = _route_with_vision_fallback(
@@ -688,11 +692,6 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         _require_bearer(authorization)
-        if not app.state.provider_meta:
-            raise HTTPException(
-                status_code=400,
-                detail="Configure a free-tier AI provider in the Providers tab before running the autonomous agent.",
-            )
         task_id = f"agent-{uuid.uuid4().hex[:8]}"
         corr_id = str(uuid.uuid4())
         sm = TaskStateMachine(task_id, "dashboard-session", corr_id)
@@ -703,6 +702,51 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         sm.transition(TaskState.PLANNING)
         sm.transition(TaskState.POLICY_VALIDATION)
         app.state.tasks[task_id] = sm
+
+        # Handle built-in safe multi-task skills immediately (e.g. "open whatsapp", timers, alarms, todos)
+        handled, receipts, skill_summary = await asyncio.to_thread(
+            skills_dispatcher.try_dispatch, body.goal.strip()
+        )
+        if handled:
+            sm.transition(TaskState.EXECUTING, policy_approved=True)
+            sm.transition(TaskState.OBSERVING)
+            sm.transition(TaskState.VERIFYING)
+            sm.transition(TaskState.COMPLETED, verification_evidence=skill_summary)
+            app.state.task_summaries[task_id] = skill_summary
+            memory.store(
+                scope="session",
+                session_id="dashboard-session",
+                category="experience",
+                content=f"Goal: '{body.goal.strip()[:80]}' -> {skill_summary[:160]}",
+            )
+            audit.record(
+                "agent_skills_dispatched",
+                {"task_id": task_id, "count": len(receipts), "kinds": [r.kind for r in receipts]},
+            )
+            await _broadcast_update(task_id, sm.state.value, skill_summary, TaskState.VERIFYING.value, corr_id)
+            return {
+                "task_id": task_id,
+                "state": sm.state.value,
+                "execution_mode": app.state.execution_mode.value,
+                "summary": skill_summary,
+                "steps": [
+                    {
+                        "step_index": i + 1,
+                        "thought": f"Executed built-in safe skill ({r.kind})",
+                        "action_type": r.kind.upper(),
+                        "parameters": {},
+                        "status": r.status,
+                        "observation": r.detail,
+                    }
+                    for i, r in enumerate(receipts)
+                ],
+            }
+
+        if not app.state.provider_meta:
+            raise HTTPException(
+                status_code=400,
+                detail="Configure a free-tier AI provider in the Providers tab before running the autonomous agent.",
+            )
 
         # pyrefly: ignore[missing-import]
         from win_client.emergency_stop import EmergencyStopController
@@ -723,11 +767,13 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
         def _plan_next(step_idx: int, history: list[AgentStepRecord]):
             obs = _observe()
+            past_exps = [r.content for r in memory.retrieve(query=body.goal.strip())[:4]]
             sys_prompt = build_agent_system_prompt(
                 str(obs["window_title"]),
                 str(obs["process_name"]),
                 obs["element_names"],
                 ocr_text=str(obs["ocr_text"]),
+                past_experiences=past_exps,
             )
             hist_text = "; ".join(
                 f"step {h.step_index}: {h.action_type} -> {h.status} ({h.observation})" for h in history
@@ -801,6 +847,12 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             steps = []
 
         app.state.task_summaries[task_id] = summary
+        memory.store(
+            scope="session",
+            session_id="dashboard-session",
+            category="experience",
+            content=f"Agent goal: '{body.goal.strip()[:80]}' -> {summary[:160]}",
+        )
         audit.record("agent_run_completed", {"task_id": task_id, "step_count": len(steps), "mode": mode_val})
         await _broadcast_update(task_id, sm.state.value, summary, TaskState.VERIFYING.value, corr_id)
         return {
