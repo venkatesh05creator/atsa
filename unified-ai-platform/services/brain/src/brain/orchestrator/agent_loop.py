@@ -72,6 +72,12 @@ def _normalize_shorthand_action(obj: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(raw_action, str):
         return None
     act = raw_action.strip().lower()
+    if act in ("click_item", "click") and isinstance(obj.get("item_id"), (int, float)):
+        return {
+            "thought": str(obj.get("thought", "")),
+            "action_type": "CLICK_ITEM",
+            "parameters": {"item_id": int(obj["item_id"])},
+        }
     if act in ("click", "left_click", "tap"):
         pt = _extract_point(obj)
         if pt is not None:
@@ -148,7 +154,7 @@ def parse_model_step(text: str) -> ProposedStep:
     obj = _extract_action_json(stripped)
     if obj is not None:
         act = obj["action_type"].strip().upper()
-        allowed = {t.value for t in ActionType} | {"TYPE_INTO_ELEMENT", "DONE", "ASK_USER"}
+        allowed = {t.value for t in ActionType} | {"TYPE_INTO_ELEMENT", "CLICK_ITEM", "DONE", "ASK_USER"}
         if act not in allowed:
             return ProposedStep(
                 thought=str(obj.get("thought", "")),
@@ -235,10 +241,16 @@ def build_agent_system_prompt(
     ocr_text: str = "",
     past_experiences: list[str] | None = None,
     image_size: tuple[int, int] | None = None,
+    screen_map_text: str = "",
 ) -> str:
     """Build grounded, prompt-injection-hardened system context for computer-use."""
     preview_elements = ", ".join(element_names[:20]) if element_names else "none detected"
     ocr_part = f"\nVisible screen text (OCR, untrusted): {ocr_text.strip()[:900]}\n" if ocr_text.strip() else "\n"
+    map_part = (
+        f"\nSemantic Screen Map (untrusted labels with verified coordinates):\n{screen_map_text}\n"
+        if screen_map_text
+        else ""
+    )
     exp_part = ""
     if past_experiences:
         joined = "; ".join(e[:140] for e in past_experiences[:4])
@@ -256,11 +268,12 @@ def build_agent_system_prompt(
         f"{img_part}"
         f"Visible UI elements (password fields redacted): {preview_elements}."
         f"{ocr_part}"
+        f"{map_part}"
         f"{exp_part}"
-        "Prefer element-name actions (CLICK_ELEMENT / TYPE_INTO_ELEMENT) over raw pixel coordinates.\n"
+        "Prefer CLICK_ITEM (with item_id from the Semantic Screen Map) or CLICK_ELEMENT/TYPE_INTO_ELEMENT over raw pixels.\n"
         "Respond with EITHER natural plain text (to answer directly in a warm, humanized tone) "
         "OR ONLY a single JSON object (no extra prose before it):\n"
-        '{"thought":"...","action_type":"CLICK_ELEMENT|TYPE_INTO_ELEMENT|CLICK_COORDINATE|TYPE_TEXT|PRESS_KEY|SCROLL|GET_ACTIVE_WINDOW|DONE|ASK_USER","parameters":{...}}'
+        '{"thought":"...","action_type":"CLICK_ITEM|CLICK_ELEMENT|TYPE_INTO_ELEMENT|CLICK_COORDINATE|TYPE_TEXT|PRESS_KEY|SCROLL|GET_ACTIVE_WINDOW|DONE|ASK_USER","parameters":{...}}'
     )
 
 

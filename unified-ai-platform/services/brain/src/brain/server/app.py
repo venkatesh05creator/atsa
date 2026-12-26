@@ -39,6 +39,12 @@ from ..orchestrator.agent_loop import (
     run_bounded_loop,
     scale_image_point,
 )
+from ..perception.screen_map import (
+    ScreenMapItem,
+    build_screen_map,
+    format_screen_map_for_prompt,
+    resolve_screen_map_item,
+)
 from ..policy.audit import AuditLogger
 from ..policy.engine import PolicyEngine
 from ..protocol.digest import compute_action_digest
@@ -206,6 +212,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         api_key: str,
         *,
         is_free: bool = True,
+        supports_vision: bool = True,
         limit: int = 200,
     ) -> None:
         adp = OpenAICompatibleAdapter(
@@ -214,6 +221,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             model_id=model_id,
             api_key=api_key,
             is_free_tier=is_free,
+            supports_vision=supports_vision,
         )
         app.state.router.register_provider(adp, request_limit=limit)
         provider_meta.append(
@@ -233,6 +241,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             "https://api.groq.com/openai/v1",
             os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile").strip(),
             groq_key,
+            supports_vision=False,
             limit=300,
         )
 
@@ -305,6 +314,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             "screen_height": 0,
             "image_width": 0,
             "image_height": 0,
+            "screen_map": [],
+            "screen_map_text": "",
         }
         try:
             # pyrefly: ignore[missing-import]
@@ -336,11 +347,13 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 max_depth=4,
                 max_nodes=80,
             )
-            els, _ = parse_accessibility_tree(uia_root)
-            ctx["element_names"] = [e.name for e in els if not e.is_password and e.name]
+            uia_els, _ = parse_accessibility_tree(uia_root)
+            ctx["element_names"] = [e.name for e in uia_els if not e.is_password and e.name]
         except Exception as exc:  # noqa: BLE001
+            uia_els = []
             logger.debug("UIA tree read skipped: %s", exc)
 
+        ocr_regions: list[Any] = []
         if include_screenshot or include_ocr:
             try:
                 # pyrefly: ignore[missing-import]
@@ -361,9 +374,9 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
 
                             ocr = WindowsWinRtOcrBackend()
                             if ocr.is_available():
-                                regions = ocr.recognize_sync(img)
+                                ocr_regions = ocr.recognize_sync(img)
                                 ctx["ocr_text"] = " | ".join(
-                                    r.text for r in regions[:40] if r.text.strip()
+                                    r.text for r in ocr_regions[:40] if r.text.strip()
                                 )
                         except Exception as exc:  # noqa: BLE001
                             logger.debug("OCR skipped: %s", exc)
@@ -385,6 +398,13 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Screen capture skipped: %s", exc)
 
+        screen_map_items = build_screen_map(
+            uia_elements=uia_els if "uia_els" in locals() else [],
+            ocr_regions=ocr_regions,
+            max_items=60,
+        )
+        ctx["screen_map"] = screen_map_items
+        ctx["screen_map_text"] = format_screen_map_for_prompt(screen_map_items)
         return ctx
 
     def _needs_screen_context(prompt: str) -> bool:
@@ -1103,6 +1123,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             )
 
         last_dims: dict[str, int] = {"sw": 0, "sh": 0, "iw": 0, "ih": 0}
+        last_screen_map: list[ScreenMapItem] = []
 
         def _plan_next(step_idx: int, history: list[AgentStepRecord]):
             obs = _observe()
@@ -1110,6 +1131,8 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             last_dims["sh"] = int(obs.get("screen_height", 0))
             last_dims["iw"] = int(obs.get("image_width", 0))
             last_dims["ih"] = int(obs.get("image_height", 0))
+            last_screen_map.clear()
+            last_screen_map.extend(obs.get("screen_map", []))
             past_exps = [
                 r.content for r in memory.retrieve(query=body.goal.strip())[:4]
             ]
@@ -1123,6 +1146,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     f"Verified recipe for {best_rcp.app_name}: {' -> '.join(best_rcp.steps)}",
                 )
             img_size = (last_dims["iw"], last_dims["ih"]) if last_dims["iw"] > 0 else None
+            map_text = str(obs.get("screen_map_text", ""))
             sys_prompt = build_agent_system_prompt(
                 str(obs["window_title"]),
                 str(obs["process_name"]),
@@ -1130,6 +1154,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 ocr_text=str(obs["ocr_text"]),
                 past_experiences=past_exps,
                 image_size=img_size,
+                screen_map_text=map_text,
             )
             hist_text = "; ".join(
                 f"step {h.step_index}: {h.action_type} -> {h.status} ({h.observation})"
@@ -1138,18 +1163,49 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             prompt = (
                 f"Goal: {body.goal}\nStep: {step_idx}\nHistory: {hist_text or 'none'}"
             )
-            resp = _route_with_vision_fallback(
-                prompt=prompt,
-                system_context=sys_prompt,
-                image_base64=str(obs["image_base64"]),
-            )
+            # When we have a Semantic Screen Map, fast text-only models (Groq ~300 ms)
+            # can pick CLICK_ITEM(id=N) directly without waiting on slow vision models.
+            if map_text:
+                resp = app.state.router.route(
+                    ProviderRequest(
+                        prompt=prompt,
+                        required_capability=ModelCapability.TEXT_PLANNING,
+                        context_summary=sys_prompt,
+                        history=tuple(app.state.chat_history[-10:]),
+                    )
+                )
+            else:
+                resp = _route_with_vision_fallback(
+                    prompt=prompt,
+                    system_context=sys_prompt,
+                    image_base64=str(obs["image_base64"]),
+                )
             return parse_model_step(resp.text)
 
         def _exec_step(step_idx: int, proposed) -> AgentStepRecord:
             act = proposed.action_type
             p = proposed.parameters
             try:
-                if act == "CLICK_ELEMENT":
+                if act == "CLICK_ITEM":
+                    item_id = int(p.get("item_id", 0))
+                    match = resolve_screen_map_item(last_screen_map, item_id)
+                    if match is None:
+                        return AgentStepRecord(
+                            step_idx,
+                            proposed.thought,
+                            act,
+                            p,
+                            "error",
+                            f"Screen map item [{item_id}] not found.",
+                        )
+                    res = input_ctrl.click_coordinate(
+                        match.center_x,
+                        match.center_y,
+                        input_authorized=True,
+                        execution_mode=mode_val,
+                    )
+                    obs = f"Clicked [{match.item_id}] '{match.label}' ({match.source}): {res.detail}"
+                elif act == "CLICK_ELEMENT":
                     # pyrefly: ignore[missing-import]
                     from win_client.uia_actions import click_element_by_name
 

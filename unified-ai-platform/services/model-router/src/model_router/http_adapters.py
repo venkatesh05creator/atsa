@@ -35,6 +35,7 @@ class OpenAICompatibleAdapter:
         model_id: str,
         api_key: str = "",
         is_free_tier: bool = True,
+        supports_vision: bool = True,
         timeout_seconds: float = 8.0,
         client: httpx.Client | None = None,
     ) -> None:
@@ -43,14 +44,13 @@ class OpenAICompatibleAdapter:
         self.model_id = model_id
         self._api_key = api_key
         self.authenticated = bool(api_key) or self.base_url.startswith(("http://127.0.0.1", "http://localhost"))
+        caps = {ModelCapability.TEXT_PLANNING, ModelCapability.TOOL_CALLING}
+        if supports_vision:
+            caps.add(ModelCapability.VISION)
         self.models = [
             ModelDescriptor(
                 model_id=model_id,
-                capabilities=frozenset({
-                    ModelCapability.TEXT_PLANNING,
-                    ModelCapability.TOOL_CALLING,
-                    ModelCapability.VISION,
-                }),
+                capabilities=frozenset(caps),
                 is_free_tier=is_free_tier,
             )
         ]
