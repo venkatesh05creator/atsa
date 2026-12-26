@@ -198,13 +198,19 @@ def run_bounded_loop(
 
         proposed = plan_next(idx, history)
         if proposed.action_type in ("DONE", "ASK_USER"):
+            msg = (
+                proposed.parameters.get("message")
+                or proposed.parameters.get("question")
+                or proposed.thought
+                or proposed.raw_response
+            )
             rec = AgentStepRecord(
                 step_index=idx,
                 thought=proposed.thought,
                 action_type=proposed.action_type,
                 parameters=proposed.parameters,
                 status="done",
-                observation=str(proposed.parameters.get("message", proposed.raw_response)),
+                observation=str(msg),
             )
             history.append(rec)
             if on_step:

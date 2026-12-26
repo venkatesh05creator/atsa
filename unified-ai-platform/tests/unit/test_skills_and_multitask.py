@@ -141,3 +141,44 @@ def test_agent_mode_dispatches_open_whatsapp_and_records_experience() -> None:
     # Verify experience was recorded into user-visible memory
     mem = client.get("/api/memory", headers=headers).json()["entries"]
     assert any("open whatsapp" in e["content"].lower() for e in mem)
+
+
+def test_ask_user_reads_question_field_instead_of_raw_json() -> None:
+    from brain.orchestrator.agent_loop import ProposedStep, run_bounded_loop
+
+    steps = run_bounded_loop(
+        max_steps=3,
+        plan_next=lambda _i, _h: ProposedStep(
+            thought="Need clarification",
+            action_type="ASK_USER",
+            parameters={"question": "Which contact should I message?"},
+            raw_response='{"action_type":"ASK_USER","parameters":{"question":"Which contact should I message?"}}',
+        ),
+        execute_step=lambda _i, _p: None,  # type: ignore[return-value]
+        is_stopped=lambda: False,
+    )
+    assert len(steps) == 1
+    assert steps[0].observation == "Which contact should I message?"
+    assert not steps[0].observation.startswith("{")
+
+
+def test_open_whatsapp_and_message_requires_mandatory_approval() -> None:
+    opened_urls: list[str] = []
+    auth = SessionAuthManager(initial_token="wa-tok")
+    app = create_app(auth_manager=auth)
+    app.state.skills_dispatcher._open_url = lambda u: opened_urls.append(u)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer wa-tok"}
+
+    resp = client.post(
+        "/api/agent/run",
+        json={"goal": "open whatsapp and also message to venky type these where are you? and send that message"},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert opened_urls == ["https://web.whatsapp.com"]
+    assert data["state"] == "WAITING_FOR_APPROVAL"
+    state = client.get("/api/state", headers=headers).json()
+    assert len(state["pending_approvals"]) == 1
+    assert state["pending_approvals"][0]["risk_category"] == "MANDATORY_APPROVAL"

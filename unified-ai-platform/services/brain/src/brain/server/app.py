@@ -708,10 +708,43 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             skills_dispatcher.try_dispatch, body.goal.strip()
         )
         if handled:
-            sm.transition(TaskState.EXECUTING, policy_approved=True)
-            sm.transition(TaskState.OBSERVING)
-            sm.transition(TaskState.VERIFYING)
-            sm.transition(TaskState.COMPLETED, verification_evidence=skill_summary)
+            approval_receipts = [r for r in receipts if r.status == "waiting_approval"]
+            if approval_receipts:
+                ar = approval_receipts[0]
+                now = datetime.now(timezone.utc)
+                raw_act: dict[str, Any] = {
+                    "action_id": f"act-{uuid.uuid4().hex[:8]}",
+                    "session_id": "dashboard-session",
+                    "device_id": "dashboard-web",
+                    "protocol_version": SUPPORTED_PROTOCOL_VERSION,
+                    "action_type": ActionType.TYPE_TEXT.value,
+                    "target_application": "WhatsApp Web",
+                    "target_window": None,
+                    "target_element": f"recipient:{ar.recipient}",
+                    "parameters": {"recipient": ar.recipient, "text": ar.message_text},
+                    "permission_context": PermissionContext(
+                        granted_scopes=["input.write"],
+                        screen_capture_authorized=app.state.screen_capture_authorized,
+                        input_authorized=True,
+                    ).model_dump(),
+                    "risk_category": RiskCategory.MANDATORY_APPROVAL.value,
+                    "approval_status": ApprovalStatus.PENDING.value,
+                    "expiry": (now + timedelta(minutes=5)).isoformat(),
+                    "correlation_id": corr_id,
+                    "execution_mode": app.state.execution_mode.value,
+                    "mandatory_approval_reason": MandatoryApprovalReason.MESSAGE_SENDING.value,
+                }
+                raw_act["action_digest"] = compute_action_digest(raw_act)
+                act = ActionRequest.model_validate(raw_act)
+                app.state.pending_actions[act.action_id] = act
+                app.state.action_to_task[act.action_id] = task_id
+                sm.transition(TaskState.WAITING_FOR_APPROVAL)
+            else:
+                sm.transition(TaskState.EXECUTING, policy_approved=True)
+                sm.transition(TaskState.OBSERVING)
+                sm.transition(TaskState.VERIFYING)
+                sm.transition(TaskState.COMPLETED, verification_evidence=skill_summary)
+
             app.state.task_summaries[task_id] = skill_summary
             memory.store(
                 scope="session",
@@ -723,7 +756,13 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 "agent_skills_dispatched",
                 {"task_id": task_id, "count": len(receipts), "kinds": [r.kind for r in receipts]},
             )
-            await _broadcast_update(task_id, sm.state.value, skill_summary, TaskState.VERIFYING.value, corr_id)
+            await _broadcast_update(
+                task_id,
+                sm.state.value,
+                skill_summary,
+                TaskState.POLICY_VALIDATION.value if approval_receipts else TaskState.VERIFYING.value,
+                corr_id,
+            )
             return {
                 "task_id": task_id,
                 "state": sm.state.value,
@@ -734,7 +773,11 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                         "step_index": i + 1,
                         "thought": f"Executed built-in safe skill ({r.kind})",
                         "action_type": r.kind.upper(),
-                        "parameters": {},
+                        "parameters": (
+                            {"recipient": r.recipient, "text": r.message_text}
+                            if r.kind == "message_approval"
+                            else {}
+                        ),
                         "status": r.status,
                         "observation": r.detail,
                     }
@@ -990,7 +1033,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                     user32.GetWindowTextW(hwnd, buf, length + 1)
                     title = buf.value.strip()
                     if title:
-                        results.append({"hwnd": int(hwnd), "title": title})
+                        results.append({"hwnd": hwnd, "title": title})
                     return len(results) < 40
 
                 user32.EnumWindows(WNDENUMPROC(_cb), 0)

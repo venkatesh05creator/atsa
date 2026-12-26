@@ -54,9 +54,11 @@ ALLOWED_APPS: dict[str, list[str]] = {
 
 @dataclass(frozen=True)
 class ActionReceipt:
-    kind: str  # "timer" | "alarm" | "todo" | "open_url" | "open_app" | "rejected"
-    status: str  # "completed" | "rejected" | "error"
+    kind: str  # "timer" | "alarm" | "todo" | "open_url" | "open_app" | "message_approval" | "rejected"
+    status: str  # "completed" | "waiting_approval" | "rejected" | "error"
     detail: str
+    recipient: str = ""
+    message_text: str = ""
 
 
 def is_safe_http_url(url: str) -> bool:
@@ -145,6 +147,31 @@ class MultiTaskDispatcher:
 
     def _dispatch_single(self, clause: str) -> ActionReceipt | None:
         low = clause.lower().strip()
+
+        # 0. Outbound message drafts (ALWAYS require explicit user approval per MESSAGE_SENDING)
+        msg_m = re.search(
+            r"^(?:also\s+)?(?:send\s+(?:a\s+)?message|message)\s+(?:to\s+)?([a-zA-Z0-9_.\s]{1,40}?)\s+(?:type(?:\s+these|\s+this)?|saying|say|with|:)\s+(.+?)(?:\s+and\s+send(?:\s+that\s+message)?)?$",
+            clause.strip(),
+            flags=re.IGNORECASE,
+        )
+        if msg_m:
+            recipient = msg_m.group(1).strip(" .,:;")
+            body_text = re.sub(r"\s+send\s+(?:that|the)\s+message\s*$", "", msg_m.group(2).strip(), flags=re.IGNORECASE).strip(" .\"'")
+            if recipient and body_text:
+                return ActionReceipt(
+                    "message_approval",
+                    "waiting_approval",
+                    (
+                        f"Paused before sending '{body_text}' to {recipient} — "
+                        "sending messages requires your explicit approval in the Approvals tab."
+                    ),
+                    recipient=recipient,
+                    message_text=body_text,
+                )
+
+        # Skip trailing confirmation-only clauses like "send that message"
+        if re.fullmatch(r"(?:and\s+)?send\s+(?:that|the|it)(?:\s+message)?", low.strip()):
+            return None
 
         # 1. Timers
         if "cancel" in low and "timer" in low:
@@ -241,7 +268,7 @@ class MultiTaskDispatcher:
             return ActionReceipt("todo", "completed", f"Open daily tasks ({len(todos)}): {desc}.")
 
         # 4. Open website / URL or allowlisted app
-        open_m = re.search(r"^(?:open|launch|go to|visit)\s+(.+)$", clause.strip(), flags=re.IGNORECASE)
+        open_m = re.search(r"^(?:please\s+)?(?:open|launch|go to|visit)\s+(.+)$", clause.strip(), flags=re.IGNORECASE)
         if open_m:
             target = open_m.group(1).strip(" .")
             t_low = target.lower()
