@@ -1,0 +1,9 @@
+search-path = [
+    "unified-ai-platform/services/brain/src",
+    "unified-ai-platform/services/model-router/src",
+    "unified-ai-platform/services/research/src",
+    "unified-ai-platform/services/voice/src",
+    "unified-ai-platform/apps/windows/src",
+    "unified-ai-platform",
+]
+python-interpreter-path = "unified-ai-platform/.venv/Scripts/python.exe"
