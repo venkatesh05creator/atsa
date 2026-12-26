@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
@@ -62,7 +62,7 @@ class OpenAICompatibleAdapter:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
-        messages = []
+        messages: list[dict[str, Any]] = []
         if request.context_summary:
             messages.append({"role": "system", "content": f"Context: {request.context_summary}"})
         if request.image_base64:

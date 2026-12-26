@@ -51,6 +51,7 @@ from ..protocol.state_machine import TaskState, TaskStateMachine
 from ..protocol.validator import ProtocolValidator
 from ..skills.dispatcher import MultiTaskDispatcher
 from ..skills.recipes import AppRecipeStore
+from ..skills.session_context import VoiceSessionContext, classify_voice_control
 from ..skills.store import TaskSkillsStore
 from .auth import SessionAuthManager
 
@@ -149,6 +150,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     memory = MemoryEngine(":memory:")
     skills_store = TaskSkillsStore(":memory:")
     recipes_store = AppRecipeStore(":memory:")
+    voice_ctx = VoiceSessionContext()
     skills_dispatcher = MultiTaskDispatcher(skills_store)
 
     app.state.auth = auth
@@ -157,6 +159,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
     app.state.memory = memory
     app.state.skills_store = skills_store
     app.state.recipes_store = recipes_store
+    app.state.voice_ctx = voice_ctx
     app.state.skills_dispatcher = skills_dispatcher
     app.state.router = ModelRouter()
     provider_meta: list[dict[str, Any]] = []
@@ -435,6 +438,55 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         sm.transition(TaskState.PLANNING)
         sm.transition(TaskState.POLICY_VALIDATION)
         app.state.tasks[task_id] = sm
+
+        # Handle hands-free voice confirm / cancel for an active pending draft
+        voice_cmd = classify_voice_control(body.prompt)
+        if voice_cmd in ("confirm", "cancel") and app.state.voice_ctx.pending_approval_id:
+            aid = app.state.voice_ctx.pending_approval_id
+            pending = app.state.pending_actions.pop(aid, None)
+            linked = app.state.action_to_task.pop(aid, None)
+            recipient = app.state.voice_ctx.active_target or "recipient"
+            draft = app.state.voice_ctx.last_draft_text
+            app.state.voice_ctx.pending_approval_id = ""
+            if pending is not None:
+                approved = voice_cmd == "confirm"
+                audit.record(
+                    "voice_approval_decision",
+                    {"action_id": aid, "approved": approved, "recipient": recipient},
+                )
+                if linked and linked in app.state.tasks:
+                    lsm = app.state.tasks[linked]
+                    if lsm.state == TaskState.WAITING_FOR_APPROVAL:
+                        if approved:
+                            lsm.transition(TaskState.EXECUTING, policy_approved=True)
+                            lsm.transition(TaskState.OBSERVING)
+                            lsm.transition(TaskState.VERIFYING)
+                            lsm.transition(
+                                TaskState.COMPLETED,
+                                verification_evidence=f"Confirmed by voice for {recipient}",
+                            )
+                        else:
+                            lsm.transition(TaskState.CANCELLED, reason="Cancelled by voice")
+                evidence = (
+                    f"Confirmed! Approved sending '{draft}' to {recipient} (execution mode: {app.state.execution_mode.value})."
+                    if approved
+                    else f"Okay, I cancelled the message to {recipient}."
+                )
+                sm.transition(TaskState.EXECUTING, policy_approved=True)
+                sm.transition(TaskState.OBSERVING)
+                sm.transition(TaskState.VERIFYING)
+                sm.transition(TaskState.COMPLETED, verification_evidence=evidence)
+                app.state.task_summaries[task_id] = evidence
+                await _broadcast_update(task_id, sm.state.value, evidence, TaskState.VERIFYING.value, corr_id)
+                return {
+                    "task_id": task_id,
+                    "state": sm.state.value,
+                    "summary": evidence,
+                    "provider_id": "asta-voice",
+                    "model_id": "confirm",
+                    "screen_shared": False,
+                    "active_window": "",
+                }
 
         lower = body.prompt.strip().lower()
         mandatory_reason: MandatoryApprovalReason | None = None
@@ -758,8 +810,10 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
                 act = ActionRequest.model_validate(raw_act)
                 app.state.pending_actions[act.action_id] = act
                 app.state.action_to_task[act.action_id] = task_id
+                app.state.voice_ctx.update_from_receipts(receipts, pending_approval_id=act.action_id)
                 sm.transition(TaskState.WAITING_FOR_APPROVAL)
             else:
+                app.state.voice_ctx.update_from_receipts(receipts)
                 sm.transition(TaskState.EXECUTING, policy_approved=True)
                 sm.transition(TaskState.OBSERVING)
                 sm.transition(TaskState.VERIFYING)
@@ -1204,6 +1258,11 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
         _require_bearer(authorization)
         return {"deleted": app.state.skills_store.delete_todo(todo_id)}
 
+    @app.get("/api/voice/context")
+    async def get_voice_context(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        _require_bearer(authorization)
+        return app.state.voice_ctx.to_dict()
+
     @app.get("/api/skills/recipes")
     async def list_recipes(authorization: str | None = Header(default=None)) -> dict[str, Any]:
         _require_bearer(authorization)
@@ -1253,6 +1312,7 @@ def create_app(auth_manager: SessionAuthManager | None = None) -> FastAPI:
             interrupted.append(sm.task_id)
         cancelled_approvals = list(app.state.pending_actions.keys())
         app.state.pending_actions.clear()
+        app.state.voice_ctx.clear()
         app.state.screen_capture_authorized = False
         app.state.execution_mode = ExecutionMode.DRY_RUN
         audit.record(

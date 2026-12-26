@@ -78,6 +78,7 @@ export function App() {
   const [windowsList, setWindowsList] = useState<DesktopWindow[]>([]);
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [voiceAutoSend, setVoiceAutoSend] = useState(false);
+  const [continuousLoop, setContinuousLoop] = useState(false);
   const [newTodoTitle, setNewTodoTitle] = useState('');
   const [newTimerMin, setNewTimerMin] = useState('5');
   const [newTimerLabel, setNewTimerLabel] = useState('');
@@ -105,6 +106,13 @@ export function App() {
   const seenTaskIdsRef = useRef<Set<string>>(new Set());
   const sendTextRef = useRef<((text: string) => Promise<void>) | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const continuousLoopRef = useRef(false);
+  const ttsSpeakingRef = useRef(false);
+  const startVoiceRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    continuousLoopRef.current = continuousLoop;
+  }, [continuousLoop]);
 
   const speakText = useCallback(
     (text: string) => {
@@ -112,12 +120,27 @@ export function App() {
       const clean = text.replace(/\bDONE\b/g, '').replace(/[*_`#]+/g, '').trim();
       if (!clean) return;
       try {
+        // Echo guard: pause mic while ASTA is speaking
+        ttsSpeakingRef.current = true;
+        try {
+          recognitionRef.current?.stop();
+        } catch {
+          // Ignore stop errors
+        }
         window.speechSynthesis.cancel();
         const utter = new SpeechSynthesisUtterance(clean.slice(0, 400));
         utter.rate = 1.02;
+        const resume = () => {
+          ttsSpeakingRef.current = false;
+          if (continuousLoopRef.current) {
+            window.setTimeout(() => startVoiceRef.current?.(), 300);
+          }
+        };
+        utter.onend = resume;
+        utter.onerror = resume;
         window.speechSynthesis.speak(utter);
       } catch {
-        // Ignore TTS playback errors
+        ttsSpeakingRef.current = false;
       }
     },
     [ttsEnabled],
@@ -140,17 +163,17 @@ export function App() {
     setVoiceActive(false);
   }, []);
 
-  const toggleVoice = useCallback(() => {
-    if (voiceActive) {
-      stopVoice();
-      return;
-    }
+  const startVoiceSession = useCallback(() => {
+    if (ttsSpeakingRef.current || recognitionRef.current) return;
     const win = window as unknown as {
       SpeechRecognition?: new () => {
         lang: string;
         interimResults: boolean;
         continuous: boolean;
-        onresult: (ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void;
+        onresult: (ev: {
+          resultIndex: number;
+          results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+        }) => void;
         onerror: (ev: { error: string }) => void;
         onend: () => void;
         start: () => void;
@@ -160,7 +183,10 @@ export function App() {
         lang: string;
         interimResults: boolean;
         continuous: boolean;
-        onresult: (ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void;
+        onresult: (ev: {
+          resultIndex: number;
+          results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+        }) => void;
         onerror: (ev: { error: string }) => void;
         onend: () => void;
         start: () => void;
@@ -175,37 +201,79 @@ export function App() {
     const rec = new SpeechRec();
     rec.lang = 'en-US';
     rec.interimResults = true;
-    rec.continuous = false;
+    rec.continuous = continuousLoopRef.current;
     rec.onresult = (ev) => {
-      let transcript = '';
+      let phrase = '';
       let isFinal = false;
-      for (let i = 0; i < ev.results.length; i += 1) {
-        transcript += ev.results[i][0].transcript;
+      const startIdx = typeof ev.resultIndex === 'number' ? ev.resultIndex : 0;
+      for (let i = startIdx; i < ev.results.length; i += 1) {
+        phrase += ev.results[i][0].transcript;
         if (ev.results[i].isFinal) isFinal = true;
       }
-      const cleaned = transcript.trim();
+      const cleaned = phrase.trim();
       setPrompt(cleaned);
-      if (voiceAutoSend && isFinal && cleaned) {
-        setVoiceNote(`Voice sent: "${cleaned}"`);
-        stopVoice();
-        void sendTextRef.current?.(cleaned);
-      } else {
-        setVoiceNote(voiceAutoSend ? 'Listening...' : 'Review transcript and click Send to confirm.');
+      if (isFinal && cleaned) {
+        const low = cleaned.toLowerCase().replace(/[^a-z\s]/g, '').trim();
+        if (low === 'stop listening' || low === 'stop voice') {
+          setContinuousLoop(false);
+          continuousLoopRef.current = false;
+          setVoiceNote('Hands-free voice stopped.');
+          stopVoice();
+          return;
+        }
+        if (voiceAutoSend || continuousLoopRef.current) {
+          setVoiceNote(`Voice sent: "${cleaned}"`);
+          if (!continuousLoopRef.current) {
+            stopVoice();
+          }
+          void sendTextRef.current?.(cleaned);
+        } else {
+          setVoiceNote('Review transcript and click Send to confirm.');
+        }
       }
     };
     rec.onerror = (ev) => {
+      if (ev.error === 'no-speech' && continuousLoopRef.current) return;
       setVoiceNote(`Voice error: ${ev.error}`);
       stopVoice();
     };
     rec.onend = () => {
-      setVoiceActive(false);
       recognitionRef.current = null;
+      if (continuousLoopRef.current && !ttsSpeakingRef.current) {
+        // Keep continuous hands-free session alive across browser timeouts
+        window.setTimeout(() => startVoiceRef.current?.(), 300);
+      } else {
+        setVoiceActive(false);
+      }
     };
     recognitionRef.current = rec;
-    setVoiceNote('Listening... speak now (will not auto-submit).');
+    setVoiceNote(
+      continuousLoopRef.current
+        ? 'Hands-free listening active — say "stop listening" to stop.'
+        : 'Listening... speak now.',
+    );
     setVoiceActive(true);
-    rec.start();
-  }, [voiceActive, stopVoice]);
+    try {
+      rec.start();
+    } catch {
+      recognitionRef.current = null;
+      setVoiceActive(false);
+    }
+  }, [voiceAutoSend, stopVoice]);
+
+  useEffect(() => {
+    startVoiceRef.current = startVoiceSession;
+  }, [startVoiceSession]);
+
+  const toggleVoice = useCallback(() => {
+    if (voiceActive) {
+      setContinuousLoop(false);
+      continuousLoopRef.current = false;
+      stopVoice();
+      return;
+    }
+    startVoiceSession();
+  }, [voiceActive, stopVoice, startVoiceSession]);
 
   const refresh = useCallback(async (token: string) => {
     try {
@@ -733,6 +801,26 @@ export function App() {
                           title="Automatically send voice commands when you finish speaking"
                         >
                           {voiceAutoSend ? 'Auto-Send: ON' : 'Auto-Send: OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = !continuousLoop;
+                            setContinuousLoop(next);
+                            continuousLoopRef.current = next;
+                            if (next) {
+                              setVoiceAutoSend(true);
+                              if (!voiceActive) startVoiceSession();
+                            } else {
+                              stopVoice();
+                            }
+                          }}
+                          className={`px-2.5 py-1 rounded text-[11px] font-medium ${
+                            continuousLoop ? 'bg-emerald-600 text-white' : 'bg-slate-800 text-slate-300'
+                          }`}
+                          title="Keep listening continuously for multi-turn voice commands"
+                        >
+                          {continuousLoop ? 'Hands-Free: ON' : 'Hands-Free: OFF'}
                         </button>
                         <button
                           type="button"
